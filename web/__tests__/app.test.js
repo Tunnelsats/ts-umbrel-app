@@ -3196,6 +3196,33 @@ describe('Post-decommission status handling & RPC bypass FAQ (#205)', () => {
         expect(document.getElementById('txt-routing-error').classList.contains('hidden')).toBe(true);
     });
 
+    test('decommissioned state with vpn_active=true and routingActive=true does not render false-green Node Routing Secured', async () => {
+        mockStatus({
+            vpn_active: true,
+            wg_status: 'Connected',
+            lnd_detected: true,
+            cln_detected: false,
+            lnd_routing_active: true,
+            cln_routing_active: false,
+            target_impl: 'lnd',
+            target_switch_pending: false,
+            rules_synced: false,
+            decommissioned: true,
+            last_error: null,
+            last_error_code: null,
+            announcement_conflicts: [],
+            announcement_diagnostics: [],
+            notices: { banners: [] }
+        });
+
+        await window.fetchStatus();
+
+        expect(document.getElementById('statusBadge').textContent).not.toBe('Protected');
+        expect(document.getElementById('txt-routing-status').textContent).not.toBe('Node Routing Secured');
+        expect(document.getElementById('txt-routing-status').textContent).toBe('Hybrid Lightning Connectivity');
+        expect(document.getElementById('badge-routing').textContent).toBe('Unsecured');
+    });
+
     test('in-app FAQ #9 documents default RPC bypass ports and RPC_BYPASS_PORTS .env override', () => {
         const tocLink = document.querySelector('#faq-toc a[data-scroll-to="faq-9"]');
         const faq9 = document.getElementById('faq-9');

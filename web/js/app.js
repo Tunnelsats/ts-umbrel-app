@@ -1794,7 +1794,7 @@ async function fetchStatus() {
 
         const {
             vpnActive, targetImpl, hasNode, routingActive,
-            rulesSynced, targetSwitchPending, dataplaneError, isProtected
+            rulesSynced, targetSwitchPending, decommissioned, dataplaneError, isProtected
         } = deriveStatusFlags(data);
         const verificationSource = data.announcement_verification_source || null;
         const isConfigFileVerification = verificationSource === 'config_file';
@@ -2005,7 +2005,7 @@ async function fetchStatus() {
         } else if (!vpnActive) {
             badgeState = BADGE_STATES.offline;
             if (txtRoutingStatus) txtRoutingStatus.textContent = "VPN Disconnected";
-        } else if (!routingActive) {
+        } else if (decommissioned || !routingActive) {
             badgeState = BADGE_STATES.unsecured;
             if (txtRoutingStatus) txtRoutingStatus.textContent = "Hybrid Lightning Connectivity";
             if (btnDashEnable) btnDashEnable.classList.remove('hidden');

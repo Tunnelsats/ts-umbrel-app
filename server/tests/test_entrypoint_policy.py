@@ -10038,6 +10038,43 @@ ipt_line="$(printf '%s' "${EVENTS}" | grep -n '^ipt_del:' | head -n 1 | cut -d: 
     assert result.returncode == 0, result.stderr
 
 
+def test_decommission_dataplane_clears_rpc_bypass_ports_in_written_state():
+    """decommission_dataplane must clear RPC_BYPASS_PORTS_NORMALIZED before write_state."""
+    result = run_bash(
+        r'''
+source "$1"
+
+K3S_MODE="false"
+SECURE_MODE="true"
+WG_IFACE="tunnelsatsv2"
+DOCKER_TARGET_IP="10.21.21.9"
+TARGET_IMPL="lnd"
+RPC_BYPASS_PORTS_NORMALIZED="8080,10009"
+
+cleanup_dataplane() { return 0; }
+verify_dataplane_decommissioned() { return 0; }
+persist_decommissioned_state() { return 0; }
+persist_kill_switch_armed_state() { return 0; }
+persist_protected_target_state() { return 0; }
+discard_pending_activation_triggers() { return 0; }
+ip() { return 0; }
+wg() { return 1; }
+wg-quick() { return 0; }
+
+decommission_dataplane "req-rpc-clear"
+[[ -z "${RPC_BYPASS_PORTS_NORMALIZED}" ]]
+python3 - "${STATE_FILE}" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    state = json.load(fh)
+assert state["decommissioned"] is True, state
+assert state["rpc_bypass_ports"] == [], state
+PYEOF
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
 
 
 
