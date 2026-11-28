@@ -6699,11 +6699,21 @@ ensure_rpc_reply_only_forward_rules() {
     if [ "${needs_sync}" -eq 1 ]; then
         log INFO "Syncing FORWARD RPC reply-only guard rules"
         if [ "${expected_count}" -eq 0 ]; then
+            # Always remove any active pref 32500 sport rules BEFORE removing
+            # their FORWARD reply-only guards so no unguarded window can exist.
+            for src in "${guard_sources[@]}"; do
+                remove_rpc_bypass_rules_for_source "${src}" "" || true
+            done
             remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
+            current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
+            if [ "${current_count}" -ne 0 ]; then
+                LAST_ERROR="Failed to clear stale tunnelsats-rpc-reply-only FORWARD guard rules"
+                return 1
+            fi
         else
             # First ensure every expected guard exists so active pref 32500
-            # sport rules never experience an unguarded window while stale
-            # guards are pruned.
+            # sport rules never experience an unguarded window while stale or
+            # duplicate guards are pruned.
             for src in "${guard_sources[@]}"; do
                 for port in "${guard_ports[@]}"; do
                     if ! ensure_rpc_reply_only_guard_for_source_port "${src}" "${port}"; then
@@ -6714,14 +6724,24 @@ ensure_rpc_reply_only_forward_rules() {
 
             current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
             if [ "${current_count}" -ne "${expected_count}" ]; then
-                local rule_line del_rule keep_rule
+                local rule_line del_rule keep_rule escaped_src escaped_wg seen_expected_keys=","
+                escaped_wg="${WG_IFACE//./\\.}"
                 while IFS= read -r rule_line; do
                     [ -n "${rule_line}" ] || continue
                     keep_rule=0
                     for src in "${guard_sources[@]}"; do
+                        escaped_src="${src//./\\.}"
                         for port in "${guard_ports[@]}"; do
-                            if [[ "${rule_line}" == *"-s ${src}"* ]] && [[ "${rule_line}" == *"--sport ${port} "* ]]; then
-                                keep_rule=1
+                            if [[ "${rule_line}" =~ [[:space:]]-s[[:space:]]+${escaped_src}(/32)?([[:space:]]|$) ]] && \
+                               [[ "${rule_line}" =~ [[:space:]]![[:space:]]+-o[[:space:]]+${escaped_wg}([[:space:]]|$) ]] && \
+                               [[ "${rule_line}" =~ [[:space:]]-p[[:space:]]+tcp([[:space:]]|$) ]] && \
+                               [[ "${rule_line}" =~ [[:space:]]--sport[[:space:]]+${port}([[:space:]]|$) ]] && \
+                               [[ "${rule_line}" =~ --ctstate[[:space:]]+(NEW,INVALID|INVALID,NEW)([[:space:]]|$) ]] && \
+                               [[ "${rule_line}" =~ [[:space:]]-j[[:space:]]+DROP([[:space:]]|$) ]]; then
+                                if [[ "${seen_expected_keys}" != *",${src}|${port},"* ]]; then
+                                    seen_expected_keys+="${src}|${port},"
+                                    keep_rule=1
+                                fi
                                 break 2
                             fi
                         done
@@ -6732,16 +6752,20 @@ ensure_rpc_reply_only_forward_rules() {
                     fi
                 done < <(iptables -S FORWARD 2>/dev/null | grep "tunnelsats-rpc-reply-only" || true)
 
+                # Never wipe-and-rebuild active guards: verify every expected
+                # guard remains installed and exact count matches, or fail closed.
+                for src in "${guard_sources[@]}"; do
+                    for port in "${guard_ports[@]}"; do
+                        if ! rpc_reply_only_guard_exists "${src}" "${port}"; then
+                            LAST_ERROR="Reply-only FORWARD guard missing for ${src} sport ${port} after pruning"
+                            return 1
+                        fi
+                    done
+                done
                 current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
                 if [ "${current_count}" -ne "${expected_count}" ]; then
-                    remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
-                    for src in "${guard_sources[@]}"; do
-                        for port in "${guard_ports[@]}"; do
-                            if ! ensure_rpc_reply_only_guard_for_source_port "${src}" "${port}"; then
-                                return 1
-                            fi
-                        done
-                    done
+                    LAST_ERROR="Failed to prune stale tunnelsats-rpc-reply-only FORWARD guard rules (${current_count}/${expected_count})"
+                    return 1
                 fi
             fi
         fi

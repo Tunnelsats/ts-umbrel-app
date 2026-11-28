@@ -7401,11 +7401,11 @@ iptables() {
             "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m comment --comment tunnelsats-wg-mark -j MARK --set-mark 0xca6c"
         return 0
     fi
-    if [[ "$1 $2 $3" == "-t mangle -D" ]]; then
+    if [[ "${1:-} ${2:-} ${3:-}" == "-t mangle -D" ]]; then
         DELETED_MANGLE+="$*"$'\n'
         return 0
     fi
-    if [[ "$1 $2" == "-t mangle" ]]; then
+    if [[ "${1:-} ${2:-}" == "-t mangle" ]]; then
         MANGLE_MUTATIONS=$((MANGLE_MUTATIONS + 1))
         return 99
     fi
@@ -9590,6 +9590,14 @@ iptables() {
             return $?
         fi
     fi
+    if [ "${op}" = "-D" ]; then
+        local rule="-A ${chain} $*"
+        if [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+            FWD_RULES="$(printf '%s' "${FWD_RULES}" | awk -v target="${rule}" 'BEGIN{done=0} !done && $0==target {done=1; next} {print}')"
+            if [ -n "${FWD_RULES}" ]; then FWD_RULES+=$'\n'; fi
+            return 0
+        fi
+    fi
     return 0
 }
 
@@ -9925,6 +9933,106 @@ ip_del_line="$(printf '%s' "${EVENTS}" | grep -n '^ip_del:10.21.21.9:8080$' | he
 rm_guard_line="$(printf '%s' "${EVENTS}" | grep -n '^rm_ipt:filter:FORWARD:tunnelsats-rpc-reply-only$' | head -n 1 | cut -d: -f1)"
 [[ -n "${ip_del_line}" && -n "${rm_guard_line}" ]]
 [[ "${ip_del_line}" -lt "${rm_guard_line}" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_rpc_reply_only_forward_pruning_never_wipes_active_guards_and_deduplicates_safely():
+    """Deduplicating and pruning stale FORWARD guards must never wipe active guards or mis-match prefix IPs."""
+    result = run_bash(
+        r'''
+source "$1"
+
+SECURE_MODE="true"
+K3S_MODE="false"
+WG_IFACE="tunnelsatsv2"
+DOCKER_TARGET_IP="10.21.21.9"
+TARGET_IMPL="lnd"
+LN_TARGET_PORT="9735"
+FORWARDING_PORT="12345"
+RPC_BYPASS_PORTS="8080"
+
+RULE_8080="-A FORWARD -s 10.21.21.9/32 ! -o tunnelsatsv2 -p tcp -m tcp --sport 8080 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP"
+RULE_96_8080="-A FORWARD -s 10.21.21.96/32 ! -o tunnelsatsv2 -p tcp -m tcp --sport 8080 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP"
+
+# Seed a duplicate active guard for 10.21.21.9:8080 AND a prefix-colliding stale guard for 10.21.21.96:8080
+FWD_RULES="${RULE_8080}
+${RULE_8080}
+${RULE_96_8080}
+"
+IP_RULES=$'32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main\n'
+MIN_ACTIVE_8080_COUNT=999
+EVENTS=""
+
+record_min_8080() {
+    local cnt
+    cnt="$(printf '%s' "${FWD_RULES}" | grep -Fc -- "${RULE_8080}" || true)"
+    if [ "${cnt}" -lt "${MIN_ACTIVE_8080_COUNT}" ]; then
+        MIN_ACTIVE_8080_COUNT="${cnt}"
+    fi
+}
+
+ip() {
+    if [[ "$1" == "rule" && "$2" == "show" ]]; then
+        printf '%s' "${IP_RULES}"
+        return 0
+    fi
+    if [[ "$1" == "rule" && "$2" == "del" ]]; then
+        EVENTS+="ip_del:$*"$'\n'
+        IP_RULES=""
+        return 0
+    fi
+    return 0
+}
+
+iptables() {
+    local args="$*"
+    if [[ "${args}" == *"-S FORWARD"* ]]; then
+        printf '%s' "${FWD_RULES}"
+        return 0
+    fi
+    if [[ "${args}" == *"-C FORWARD"* ]]; then
+        if [[ "${args}" == *"-s 10.21.21.9 "* && "${args}" == *"--sport 8080"* ]]; then
+            printf '%s' "${FWD_RULES}" | grep -Fq -- "${RULE_8080}"
+            return $?
+        fi
+        return 1
+    fi
+    if [[ "${args}" == *"-D FORWARD"* ]]; then
+        EVENTS+="ipt_del:${args}"$'\n'
+        # Remove only the FIRST matching copy (matching real iptables -D semantics)
+        if [[ "${args}" == *"-s 10.21.21.96/32"* ]]; then
+            FWD_RULES="$(printf '%s' "${FWD_RULES}" | awk -v target="${RULE_96_8080}" 'BEGIN{done=0} !done && $0==target {done=1; next} {print}')"$'\n'
+        elif [[ "${args}" == *"-s 10.21.21.9/32"* ]]; then
+            FWD_RULES="$(printf '%s' "${FWD_RULES}" | awk -v target="${RULE_8080}" 'BEGIN{done=0} !done && $0==target {done=1; next} {print}')"$'\n'
+        fi
+        record_min_8080
+        return 0
+    fi
+    return 0
+}
+
+ensure_rpc_reply_only_forward_rules
+# 1. Exact deduplication + stale 10.21.21.96 removal
+final_cnt="$(printf '%s' "${FWD_RULES}" | grep -Fc -- "tunnelsats-rpc-reply-only" || true)"
+[[ "${final_cnt}" -eq 1 ]]
+printf '%s' "${FWD_RULES}" | grep -Fq -- "${RULE_8080}"
+! printf '%s' "${FWD_RULES}" | grep -Fq -- "${RULE_96_8080}"
+# 2. Active guard for 10.21.21.9:8080 NEVER dropped to 0 during pruning
+[[ "${MIN_ACTIVE_8080_COUNT}" -ge 1 ]]
+
+# 3. Disabling via RPC_BYPASS_PORTS=none must delete pref 32500 sport rule BEFORE removing FORWARD guard
+RPC_BYPASS_PORTS="none"
+EVENTS=""
+ensure_rpc_reply_only_forward_rules
+[[ -z "${IP_RULES}" ]]
+final_cnt="$(printf '%s' "${FWD_RULES}" | grep -Fc -- "tunnelsats-rpc-reply-only" || true)"
+[[ "${final_cnt}" -eq 0 ]]
+ip_line="$(printf '%s' "${EVENTS}" | grep -n '^ip_del:' | head -n 1 | cut -d: -f1)"
+ipt_line="$(printf '%s' "${EVENTS}" | grep -n '^ipt_del:' | head -n 1 | cut -d: -f1)"
+[[ -n "${ip_line}" && -n "${ipt_line}" ]]
+[[ "${ip_line}" -lt "${ipt_line}" ]]
 '''
     )
     assert result.returncode == 0, result.stderr
