@@ -87,6 +87,7 @@ export TUNNELSATS_K8S_NODE_NAME="${TUNNELSATS_K8S_NODE_NAME:-}"
 export K3S_BYPASS_CIDRS="${K3S_BYPASS_CIDRS:-10.42.0.0/16,10.43.0.0/16}"
 export RPC_BYPASS_PORTS="${RPC_BYPASS_PORTS:-}"
 PROC_SYS_NET_IPV4_CONF_DIR="${PROC_SYS_NET_IPV4_CONF_DIR:-/proc/sys/net/ipv4/conf}"
+PROC_SYS_NET_IPV4_LOCAL_PORT_RANGE="${PROC_SYS_NET_IPV4_LOCAL_PORT_RANGE:-/proc/sys/net/ipv4/ip_local_port_range}"
 export K3S_POD_CIDRS="${K3S_POD_CIDRS:-}"
 export K3S_IPV6_BYPASS_CIDRS="${K3S_IPV6_BYPASS_CIDRS:-}"
 export K3S_IPV6_POD_CIDRS="${K3S_IPV6_POD_CIDRS:-}"
@@ -299,6 +300,7 @@ K3S_DNS_CHANGED="0"
 K3S_BYPASS_CIDRS_NORMALIZED=""
 RPC_BYPASS_PORTS_NORMALIZED=""
 RPC_BYPASS_CHANGED="0"
+RPC_REPLY_GUARD_CHANGED="0"
 K3S_IPV6_QUARANTINE_CIDR=""
 K3S_POD_API_QUERY_OK="false"
 K3S_CANDIDATE_POD_IPS=""
@@ -6299,6 +6301,7 @@ normalize_rpc_bypass_ports() {
         RPC_UMBREL_CLN_IP="${UMBREL_CLN_IP:-}" \
         RPC_LN_TARGET_PORT="${LN_TARGET_PORT:-}" \
         RPC_FORWARDING_PORT="${FORWARDING_PORT:-}" \
+        RPC_LOCAL_PORT_RANGE_PATH="${PROC_SYS_NET_IPV4_LOCAL_PORT_RANGE:-/proc/sys/net/ipv4/ip_local_port_range}" \
         python3 -c '
 import os
 import re
@@ -6331,6 +6334,19 @@ for env_name in ("RPC_LN_TARGET_PORT", "RPC_FORWARDING_PORT"):
     if val and re.fullmatch(r"[0-9]+", val, flags=re.ASCII):
         denied.add(int(val, 10))
 
+ephem_low, ephem_high = 32768, 60999
+range_path = os.environ.get("RPC_LOCAL_PORT_RANGE_PATH", "").strip()
+if range_path:
+    try:
+        with open(range_path, "r", encoding="utf-8") as fh:
+            parts = fh.read().strip().split()
+        if len(parts) == 2 and all(re.fullmatch(r"[0-9]+", p, flags=re.ASCII) for p in parts):
+            lo, hi = int(parts[0], 10), int(parts[1], 10)
+            if 1 <= lo <= hi <= 65535:
+                ephem_low, ephem_high = lo, hi
+    except OSError:
+        pass
+
 tokens = [t for t in re.split(r"[\s,]+", raw) if t]
 if not tokens:
     raise SystemExit("no valid ports specified")
@@ -6344,6 +6360,8 @@ for token in tokens:
         raise SystemExit(f"port {port} out of range 1..65535")
     if port in denied:
         raise SystemExit(f"port {port} is forbidden (P2P/DNS/forwarding port)")
+    if ephem_low <= port <= ephem_high:
+        raise SystemExit(f"port {port} overlaps host ephemeral port range ({ephem_low}-{ephem_high})")
     ports.add(port)
 
 print(",".join(str(p) for p in sorted(ports)))
@@ -6539,6 +6557,138 @@ check_docker_bridge_rp_filter() {
     if [ "${max_val}" -eq 1 ]; then
         log WARN "Strict reverse-path filtering detected (all/rp_filter=${all_raw:-unknown}, ${BRIDGE_NAME:-bridge}/rp_filter=${bridge_raw:-unknown}); asymmetric non-local RPC replies on bypassed ports (${RPC_BYPASS_PORTS_NORMALIZED}) may be dropped. Consider running: sudo sysctl -w net.ipv4.conf.all.rp_filter=2"
     fi
+
+    return 0
+}
+
+rpc_reply_only_guard_sources() {
+    if [[ "${K3S_MODE}" == "true" ]]; then
+        return 0
+    fi
+    if [[ "${SECURE_MODE}" == "true" ]]; then
+        if [ -n "${DOCKER_TARGET_IP:-}" ]; then
+            printf '%s\n' "${DOCKER_TARGET_IP}"
+        fi
+        return 0
+    fi
+
+    local entry source seen=","
+    local emitted=0
+    for entry in "${TARGET_IPV4_ENDPOINTS[@]}"; do
+        [ -n "${entry}" ] || continue
+        IFS='|' read -r source _ <<< "${entry}"
+        [ -n "${source}" ] || continue
+        if [[ "${seen}" != *",${source},"* ]]; then
+            seen+="${source},"
+            printf '%s\n' "${source}"
+            emitted=1
+        fi
+    done
+
+    if [ "${emitted}" -eq 0 ] && [ -n "${DOCKER_TARGET_IP:-}" ]; then
+        printf '%s\n' "${DOCKER_TARGET_IP}"
+    fi
+}
+
+ensure_rpc_reply_only_forward_rules() {
+    RPC_REPLY_GUARD_CHANGED="0"
+    if [[ "${K3S_MODE}" == "true" ]]; then
+        return 0
+    fi
+
+    if ! normalize_rpc_bypass_ports; then
+        return 1
+    fi
+
+    local -a guard_sources=()
+    local -a guard_ports=()
+    local src port expected_count current_count needs_sync=0
+
+    while IFS= read -r src; do
+        [ -n "${src}" ] && guard_sources+=("${src}")
+    done < <(rpc_reply_only_guard_sources)
+
+    if [ -n "${RPC_BYPASS_PORTS_NORMALIZED:-}" ]; then
+        IFS=',' read -r -a guard_ports <<< "${RPC_BYPASS_PORTS_NORMALIZED}"
+    fi
+
+    expected_count=$(( ${#guard_sources[@]} * ${#guard_ports[@]} ))
+    current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
+
+    if [ "${current_count}" -ne "${expected_count}" ]; then
+        needs_sync=1
+    elif [ "${expected_count}" -gt 0 ]; then
+        for src in "${guard_sources[@]}"; do
+            for port in "${guard_ports[@]}"; do
+                if ! iptables -C FORWARD -s "${src}" ! -o "${WG_IFACE}" -p tcp --sport "${port}" \
+                    -m conntrack --ctstate NEW,INVALID \
+                    -m comment --comment "tunnelsats-rpc-reply-only" -j DROP 2>/dev/null; then
+                    needs_sync=1
+                    break 2
+                fi
+            done
+        done
+    fi
+
+    if [ "${needs_sync}" -eq 1 ]; then
+        log INFO "Syncing FORWARD RPC reply-only guard rules"
+        remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
+        for src in "${guard_sources[@]}"; do
+            for port in "${guard_ports[@]}"; do
+                if ! iptables -I FORWARD 1 -s "${src}" ! -o "${WG_IFACE}" -p tcp --sport "${port}" \
+                    -m conntrack --ctstate NEW,INVALID \
+                    -m comment --comment "tunnelsats-rpc-reply-only" -j DROP; then
+                    LAST_ERROR="Failed to add FORWARD RPC reply-only guard for ${src} sport ${port}"
+                    return 1
+                fi
+            done
+        done
+        RPC_REPLY_GUARD_CHANGED="1"
+    fi
+
+    return 0
+}
+
+rpc_reply_only_forward_rules_are_synced() {
+    if [[ "${K3S_MODE}" == "true" ]]; then
+        return 0
+    fi
+
+    if ! normalize_rpc_bypass_ports; then
+        log WARN "rules_are_synced: ${LAST_ERROR}"
+        return 1
+    fi
+
+    local -a guard_sources=()
+    local -a guard_ports=()
+    local src port expected_count current_count
+
+    while IFS= read -r src; do
+        [ -n "${src}" ] && guard_sources+=("${src}")
+    done < <(rpc_reply_only_guard_sources)
+
+    if [ -n "${RPC_BYPASS_PORTS_NORMALIZED:-}" ]; then
+        IFS=',' read -r -a guard_ports <<< "${RPC_BYPASS_PORTS_NORMALIZED}"
+    fi
+
+    expected_count=$(( ${#guard_sources[@]} * ${#guard_ports[@]} ))
+    current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
+
+    if [ "${current_count}" -ne "${expected_count}" ]; then
+        log WARN "rules_are_synced: FORWARD RPC reply-only guard count FAIL (expected=${expected_count}, actual=${current_count})"
+        return 1
+    fi
+
+    for src in "${guard_sources[@]}"; do
+        for port in "${guard_ports[@]}"; do
+            if ! iptables -C FORWARD -s "${src}" ! -o "${WG_IFACE}" -p tcp --sport "${port}" \
+                -m conntrack --ctstate NEW,INVALID \
+                -m comment --comment "tunnelsats-rpc-reply-only" -j DROP 2>/dev/null; then
+                log WARN "rules_are_synced: FORWARD RPC reply-only guard for ${src} sport ${port} FAIL"
+                return 1
+            fi
+        done
+    done
 
     return 0
 }
@@ -9106,6 +9256,15 @@ ensure_nat_forward_rules() {
         fi
     fi
 
+    if [[ "${K3S_MODE}" != "true" ]]; then
+        if ! ensure_rpc_reply_only_forward_rules; then
+            return 1
+        fi
+        if [ "${RPC_REPLY_GUARD_CHANGED:-0}" = "1" ]; then
+            changed=1
+        fi
+    fi
+
     NAT_CHANGED="${changed}"
 
     # Verify MASQUERADE positioning to ensure deterministic routing priority (Grep ID 3033104618)
@@ -9624,6 +9783,12 @@ ipv4_rules_are_synced() {
             return 1
         fi
 
+        if [[ "${SECURE_MODE}" == "true" ]]; then
+            if ! rpc_reply_only_forward_rules_are_synced; then
+                return 1
+            fi
+        fi
+
         # 5. MASQUERADE check
         if ! iptables -t nat -C POSTROUTING -s "${DOCKER_TARGET_IP}" -o "${WG_IFACE}" \
             -m comment --comment "tunnelsats-masq" -j MASQUERADE 2>/dev/null; then
@@ -9703,6 +9868,10 @@ ipv4_rules_are_synced() {
     if ! iptables -C FORWARD -i "${BRIDGE_NAME}" -o "${WG_IFACE}" \
         -m comment --comment "tunnelsats-forward-out" -j ACCEPT 2>/dev/null; then
         log WARN "rules_are_synced: FORWARD out FAIL"
+        return 1
+    fi
+
+    if ! rpc_reply_only_forward_rules_are_synced; then
         return 1
     fi
 
@@ -9864,6 +10033,7 @@ cleanup_dataplane() {
     remove_tagged_iptables_rules filter FORWARD "tunnelsats-forward-out"
     if [ "${keep_tunnel}" = false ]; then
         remove_tagged_iptables_rules filter FORWARD "tunnelsats-k3s-egress-guard"
+        remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
     fi
     cleanup_legacy_connmark_mangle_rules
 
@@ -11595,7 +11765,7 @@ _verify_dataplane_decommissioned_inner() {
     if iptables -t nat -S PREROUTING 2>/dev/null | grep -Eq -- "tunnelsats-(dnat|k3s-dns)" || \
        iptables -t nat -S POSTROUTING 2>/dev/null | grep -Fq -- "tunnelsats-masq" || \
        iptables -S INPUT 2>/dev/null | grep -Eq -- "tunnelsats-k3s-dns-(in|guard)" || \
-       iptables -S FORWARD 2>/dev/null | grep -Eq -- "tunnelsats-(forward-in|forward-out|k3s-egress-guard|k3s-dns-guard)" || \
+       iptables -S FORWARD 2>/dev/null | grep -Eq -- "tunnelsats-(forward-in|forward-out|k3s-egress-guard|k3s-dns-guard|rpc-reply-only)" || \
        iptables -t mangle -S PREROUTING 2>/dev/null | grep -Eq -- "tunnelsats-(conn-restore|k3s-non-target)" || \
        iptables -t mangle -S FORWARD 2>/dev/null | grep -Eq -- "tunnelsats-(wg-mark|conn-save)"; then
         LAST_ERROR="Failed to remove tagged IPv4 dataplane iptables rules"

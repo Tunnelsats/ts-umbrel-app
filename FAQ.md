@@ -156,7 +156,7 @@ RPC_BYPASS_PORTS=none
 ```
 
 > [!WARNING]
-> **Security guardrail:** P2P and DNS ports (`9735`, `9736`, `53`, your detected Lightning P2P port, and your WireGuard forwarding port) are hard-blocked. Entering any forbidden port causes reconciliation to fail closed so your node cannot leak P2P or DNS traffic outside WireGuard.
+> **Security guardrail:** P2P, DNS, and host ephemeral ports (`9735`, `9736`, `53`, your detected Lightning P2P port, your WireGuard forwarding port, and the host `ip_local_port_range`, default `32768-60999`) are hard-blocked and cause reconciliation to fail closed. In addition, a reply-only `FORWARD` firewall guard drops any `NEW` or `INVALID` outbound TCP connection from bypassed source ports outside WireGuard (`tunnelsatsv2`), so only established wallet replies leave via `table main`.
 
 **Troubleshooting (Community Automatic Mode, `SECURE_MODE=false`):**
 If non-local RPC replies (for example over Tailscale) still time out on a host configured with strict reverse-path filtering (`rp_filter=1`), switch the host to loose reverse-path filtering:

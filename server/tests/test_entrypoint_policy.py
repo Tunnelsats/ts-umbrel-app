@@ -7355,6 +7355,8 @@ iptables() {
     fi
     if [[ "$*" == "-S FORWARD" ]]; then
         printf '%s\n' \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 8080 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 10009 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
             "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
             "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
         return 0
@@ -7409,6 +7411,8 @@ iptables() {
     fi
     if [[ "$*" == "-S FORWARD" ]]; then
         printf '%s\n' \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 8080 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 10009 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
             "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
             "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
         return 0
@@ -7537,6 +7541,8 @@ get_target_subnet() { printf '10.21.21.0/24\n'; }
 iptables() {
     if [[ "$*" == "-S FORWARD" ]]; then
         printf '%s\n' \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 8080 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 10009 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
             "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
             "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
         return 0
@@ -8786,6 +8792,8 @@ ip() {
 iptables() {
     if [[ "$*" == "-S FORWARD" ]]; then
         printf '%s\n' \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 8080 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 10009 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
             "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
             "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
         return 0
@@ -8922,6 +8930,12 @@ ip() {
 iptables() {
     if [[ "$*" == "-S FORWARD" ]]; then
         printf '%s\n' \
+            "-A FORWARD -s 10.9.9.9 ! -o tunnelsatsv2 -p tcp --sport 2106 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
+            "-A FORWARD -s 10.9.9.9 ! -o tunnelsatsv2 -p tcp --sport 2107 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
+            "-A FORWARD -s 10.9.9.9 ! -o tunnelsatsv2 -p tcp --sport 2110 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 2106 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 2107 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
+            "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 2110 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP" \
             "-A FORWARD -i tunnelsatsv2 -o br-123456789abc -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
             "-A FORWARD -i tunnelsatsv2 -o br-123456789abc -d 10.9.9.9 -p tcp --dport 9736 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
         return 0
@@ -9408,6 +9422,326 @@ check_docker_bridge_rp_filter 2>"${err_file}"
 '''
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_rpc_bypass_rejects_ephemeral_ports_default_and_custom_range():
+    result = run_bash(
+        r'''
+source "$1"
+
+TARGET_IMPL="lnd"
+LN_TARGET_PORT="9735"
+FORWARDING_PORT="19735"
+
+# 1. Fallback range (32768-60999) when file is missing or malformed
+PROC_SYS_NET_IPV4_LOCAL_PORT_RANGE="${POLICY_TEST_STATE_FILE}.missing_port_range"
+for ephem_port in "32768" "40000" "60999" "8080,40000"; do
+    RPC_BYPASS_PORTS="${ephem_port}"
+    RPC_BYPASS_PORTS_NORMALIZED="8080"
+    LAST_ERROR=""
+    if normalize_rpc_bypass_ports; then
+        echo "Expected ephemeral rejection for ${ephem_port}" >&2
+        exit 1
+    fi
+    [[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "" ]]
+    [[ "${LAST_ERROR}" == "Invalid RPC_BYPASS_PORTS:"* ]]
+    [[ "${LAST_ERROR}" == *"overlaps host ephemeral port range (32768-60999)"* ]]
+done
+
+# Boundary ports outside 32768-60999 are accepted
+RPC_BYPASS_PORTS="32767,61000"
+normalize_rpc_bypass_ports
+[[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "32767,61000" ]]
+
+# Malformed file also falls back to 32768-60999
+RANGE_FILE="${POLICY_TEST_STATE_FILE}.port_range"
+printf 'not-a-range\n' > "${RANGE_FILE}"
+PROC_SYS_NET_IPV4_LOCAL_PORT_RANGE="${RANGE_FILE}"
+RPC_BYPASS_PORTS="40000"
+if normalize_rpc_bypass_ports; then exit 1; fi
+[[ "${LAST_ERROR}" == *"overlaps host ephemeral port range (32768-60999)"* ]]
+
+# 2. Custom host ip_local_port_range file is honored
+printf '15000\t20000\n' > "${RANGE_FILE}"
+for ephem_port in "15000" "18000" "20000"; do
+    RPC_BYPASS_PORTS="${ephem_port}"
+    LAST_ERROR=""
+    if normalize_rpc_bypass_ports; then
+        echo "Expected custom ephemeral rejection for ${ephem_port}" >&2
+        exit 1
+    fi
+    [[ "${LAST_ERROR}" == *"overlaps host ephemeral port range (15000-20000)"* ]]
+done
+
+RPC_BYPASS_PORTS="40000"
+normalize_rpc_bypass_ports
+[[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "40000" ]]
+
+# Default LND and CLN ports remain valid
+RPC_BYPASS_PORTS=""
+TARGET_IMPL="lnd"
+normalize_rpc_bypass_ports
+[[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "8080,10009" ]]
+TARGET_IMPL="cln"
+LN_TARGET_PORT="9736"
+normalize_rpc_bypass_ports
+[[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "2106,2107,2110" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_rpc_reply_only_forward_guard_lifecycle_and_decommission():
+    result = run_bash(
+        r'''
+source "$1"
+
+WG_IFACE="tunnelsatsv2"
+FORWARDING_PORT="19735"
+BRIDGE_NAME="br-abcdef012345"
+DOCKER_NETWORK_SUBNET="10.9.9.0/25"
+
+fail_closed_policy_prerequisites_are_synced() { return 0; }
+reconcile_kill_switch_is_clear() { return 0; }
+get_target_subnet() { printf '10.21.21.0/24\n'; }
+cleanup_legacy_connmark_mangle_rules() { LEGACY_MANGLE_RULES_REMOVED="0"; return 0; }
+cleanup_ipv6_containment() { :; }
+ensure_k3s_dns_protection() { K3S_DNS_CHANGED="0"; return 0; }
+k3s_candidate_pod_guards_are_synced() { return 0; }
+k3s_dns_protection_is_synced() { return 0; }
+verify_k3s_target_routes() { return 0; }
+verify_docker_target_routes() { return 0; }
+docker_source_policy_rules_are_synced() { return 0; }
+wg() { return 1; }
+wg-quick() { return 0; }
+ip6tables() { return 0; }
+
+FWD_RULES=""
+NAT_PREROUTING=""
+NAT_POSTROUTING=""
+
+remove_tagged_iptables_rules() {
+    local tbl="$1" chain="$2" tag="$3"
+    if [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+        FWD_RULES="$(printf '%s' "${FWD_RULES}" | grep -vF "${tag}" || true)"
+        if [ -n "${FWD_RULES}" ]; then FWD_RULES+=$'\n'; fi
+    elif [ "${tbl}" = "nat" ] && [ "${chain}" = "PREROUTING" ]; then
+        NAT_PREROUTING="$(printf '%s' "${NAT_PREROUTING}" | grep -vF "${tag}" || true)"
+        if [ -n "${NAT_PREROUTING}" ]; then NAT_PREROUTING+=$'\n'; fi
+    elif [ "${tbl}" = "nat" ] && [ "${chain}" = "POSTROUTING" ]; then
+        NAT_POSTROUTING="$(printf '%s' "${NAT_POSTROUTING}" | grep -vF "${tag}" || true)"
+        if [ -n "${NAT_POSTROUTING}" ]; then NAT_POSTROUTING+=$'\n'; fi
+    fi
+    return 0
+}
+
+iptables() {
+    local tbl="filter"
+    if [ "$1" = "-t" ]; then
+        tbl="$2"
+        shift 2
+    fi
+    local op="$1"
+    local chain="$2"
+    shift 2
+    if [ "${op}" = "-S" ]; then
+        if [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+            printf '%s' "${FWD_RULES}"
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "PREROUTING" ]; then
+            printf '%s' "${NAT_PREROUTING}"
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "POSTROUTING" ]; then
+            printf '%s' "${NAT_POSTROUTING}"
+        fi
+        return 0
+    fi
+    if [ "${op}" = "-I" ]; then
+        local pos=""
+        if [[ "$1" =~ ^[0-9]+$ ]]; then
+            pos="$1"
+            shift
+        fi
+        local rule="-A ${chain} $*"
+        if [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+            if [ "${pos}" = "1" ]; then
+                FWD_RULES="${rule}"$'\n'"${FWD_RULES}"
+            else
+                FWD_RULES+="${rule}"$'\n'
+            fi
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "PREROUTING" ]; then
+            NAT_PREROUTING+="${rule}"$'\n'
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "POSTROUTING" ]; then
+            NAT_POSTROUTING="${rule}"$'\n'"${NAT_POSTROUTING}"
+        fi
+        return 0
+    fi
+    if [ "${op}" = "-C" ]; then
+        local rule="-A ${chain} $*"
+        if [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+            printf '%s' "${FWD_RULES}" | grep -qxF -- "${rule}"
+            return $?
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "PREROUTING" ]; then
+            printf '%s' "${NAT_PREROUTING}" | grep -qxF -- "${rule}"
+            return $?
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "POSTROUTING" ]; then
+            printf '%s' "${NAT_POSTROUTING}" | grep -qxF -- "${rule}"
+            return $?
+        fi
+    fi
+    return 0
+}
+
+# --- 1. Secure Mode: installs reply-only DROP guards at top of FORWARD ---
+K3S_MODE="false"
+SECURE_MODE="true"
+TARGET_IMPL="lnd"
+DOCKER_TARGET_IP="10.21.21.9"
+LN_TARGET_PORT="9735"
+RPC_BYPASS_PORTS=""
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main\n32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main\n32500:\tfrom 10.21.21.9 ipproto tcp sport 10009 lookup main\n32764:\tfrom 10.21.21.9 lookup 51820\n'
+        return 0
+    fi
+    if [[ "$*" == "rule show pref 32500" ]]; then
+        printf '32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main\n32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main\n32500:\tfrom 10.21.21.9 ipproto tcp sport 10009 lookup main\n'
+        return 0
+    fi
+    return 0
+}
+
+FWD_RULES=""
+NAT_PREROUTING=""
+NAT_POSTROUTING=""
+
+ensure_nat_forward_rules
+[[ "${NAT_CHANGED}" == "1" ]]
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-rpc-reply-only')" == "2" ]]
+printf '%s' "${FWD_RULES}" | grep -qxF -- "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 8080 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP"
+printf '%s' "${FWD_RULES}" | grep -qxF -- "-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 10009 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP"
+# Inserted at top of FORWARD
+[[ "$(printf '%s' "${FWD_RULES}" | head -n 1)" == *"tunnelsats-rpc-reply-only"* ]]
+ipv4_rules_are_synced
+
+# Idempotent second call
+ensure_nat_forward_rules
+[[ "${NAT_CHANGED}" == "0" ]]
+
+# Drift detection: extra stale guard fails sync and is cleaned by ensure_nat_forward_rules
+FWD_RULES+=$'-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 9999 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP\n'
+if ipv4_rules_are_synced; then exit 1; fi
+ensure_nat_forward_rules
+[[ "${NAT_CHANGED}" == "1" ]]
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-rpc-reply-only')" == "2" ]]
+ipv4_rules_are_synced
+
+# Drift detection: missing guard fails sync
+FWD_RULES="$(printf '%s' "${FWD_RULES}" | grep -vF -- '--sport 10009' || true)"$'\n'
+if ipv4_rules_are_synced; then exit 1; fi
+
+# Disabling with RPC_BYPASS_PORTS=none removes all rpc-reply-only guards
+RPC_BYPASS_PORTS="none"
+ensure_nat_forward_rules
+[[ "${NAT_CHANGED}" == "1" ]]
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-rpc-reply-only')" == "0" ]]
+
+# Stray guard when disabled fails ipv4_rules_are_synced
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main\n32764:\tfrom 10.21.21.9 lookup 51820\n'
+        return 0
+    fi
+    if [[ "$*" == "rule show pref 32500" ]]; then
+        printf '32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main\n'
+        return 0
+    fi
+    return 0
+}
+ipv4_rules_are_synced
+FWD_RULES+=$'-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 8080 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP\n'
+if ipv4_rules_are_synced; then exit 1; fi
+
+# --- 2. Docker Automatic Mode: multi-endpoint CLN installs 6 guards (2 sources x 3 ports) ---
+K3S_MODE="false"
+SECURE_MODE="false"
+TARGET_IMPL="cln"
+DOCKER_TARGET_IP="10.9.9.9"
+LN_TARGET_PORT="9736"
+RPC_BYPASS_PORTS=""
+TARGET_IPV4_ENDPOINTS=(
+    "10.9.9.9|10.9.9.0/25|10.9.9.1|1|101"
+    "10.21.21.9|10.21.0.0/16|10.21.0.1|0|100"
+)
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '32500:\tfrom 10.9.9.0/25 to 10.9.9.0/25 lookup main\n32763:\tfrom 10.9.9.1 lookup 51820\n32764:\tfrom 10.9.9.0/25 lookup 51820\n'
+        return 0
+    fi
+    if [[ "$*" == "rule show pref 32500" ]]; then
+        printf '32500:\tfrom 10.9.9.0/25 to 10.9.9.0/25 lookup main\n'
+        return 0
+    fi
+    if [[ "$*" == "rule show pref 32763" ]]; then
+        printf '32763:\tfrom 10.9.9.1 lookup 51820\n'
+        return 0
+    fi
+    return 0
+}
+
+FWD_RULES=""
+NAT_PREROUTING=""
+NAT_POSTROUTING=""
+ensure_nat_forward_rules
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-rpc-reply-only')" == "6" ]]
+for ep in "10.9.9.9" "10.21.21.9"; do
+    for prt in 2106 2107 2110; do
+        printf '%s' "${FWD_RULES}" | grep -qxF -- "-A FORWARD -s ${ep} ! -o tunnelsatsv2 -p tcp --sport ${prt} -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP"
+    done
+done
+ipv4_rules_are_synced
+
+# Missing one endpoint guard fails sync
+FWD_RULES="$(printf '%s' "${FWD_RULES}" | grep -vF -- '-s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 2110' || true)"$'\n'
+if ipv4_rules_are_synced; then exit 1; fi
+ensure_nat_forward_rules
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-rpc-reply-only')" == "6" ]]
+
+# --- 3. cleanup_dataplane --keep-tunnel preserves rpc-reply-only; full cleanup removes it ---
+MANAGED_DOCKER_IPV4_ENDPOINTS=()
+DOCKER_POLICY_STATE_LOADED="true"
+persist_managed_docker_policy_state
+cleanup_dataplane "--keep-tunnel"
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-rpc-reply-only')" == "6" ]]
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-forward-in')" == "0" ]]
+
+# Residual rpc-reply-only rule MUST fail _verify_dataplane_decommissioned_inner
+ip() { return 0; }
+DECOMMISSION_SAVED_DOCKER_ENDPOINTS=()
+DECOMMISSION_SAVED_IPV6_ADDRESSES=()
+DECOMMISSION_SAVED_IPV6_TABLE_MANAGED="false"
+if _verify_dataplane_decommissioned_inner; then exit 1; fi
+[[ "${LAST_ERROR}" == *"Failed to remove tagged IPv4 dataplane iptables rules"* ]]
+
+# Full cleanup removes rpc-reply-only and passes decommission verification
+cleanup_dataplane
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-rpc-reply-only')" == "0" ]]
+_verify_dataplane_decommissioned_inner
+
+# --- 4. K3S_MODE=true does NOT install tunnelsats-rpc-reply-only ---
+K3S_MODE="true"
+SECURE_MODE="false"
+TARGET_IMPL="lnd"
+DOCKER_TARGET_IP="10.42.1.7"
+LN_TARGET_PORT="9735"
+RPC_BYPASS_PORTS="8080,10009"
+FWD_RULES=""
+NAT_PREROUTING=""
+NAT_POSTROUTING=""
+ensure_nat_forward_rules
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-rpc-reply-only')" == "0" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
 
 
 
