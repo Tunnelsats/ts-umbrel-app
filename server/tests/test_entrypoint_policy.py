@@ -8651,6 +8651,9 @@ ip() {
     fi
     return 1
 }
+iptables() {
+    return 0
+}
 
 RPC_BYPASS_PORTS_NORMALIZED="8080,10009"
 ensure_rpc_bypass_rules_for_source "10.21.21.9"
@@ -9741,6 +9744,191 @@ ensure_nat_forward_rules
 '''
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_rpc_bypass_strict_fail_closed_guard_ordering_and_keep_tunnel_pruning():
+    result = run_bash(
+        r'''
+source "$1"
+
+WG_IFACE="tunnelsatsv2"
+DOCKER_NETWORK_SUBNET="10.9.9.0/25"
+get_target_subnet() { printf '10.21.21.0/24\n'; }
+cleanup_legacy_connmark_mangle_rules() { :; }
+cleanup_ipv6_containment() { :; }
+wg() { return 1; }
+wg-quick() { return 0; }
+ip6tables() { return 0; }
+
+# --- 1. ensure_rpc_bypass_rules_for_source installs FORWARD guard BEFORE ip rule add sport ---
+RULES=""
+FWD_RULES=""
+EVENTS=""
+FAIL_GUARD_INSTALL=0
+
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '%s' "${RULES}"
+        return 0
+    fi
+    if [[ "$*" == "rule show pref "* ]]; then
+        local pref="${4}"
+        printf '%s' "${RULES}" | grep "^${pref}:" || true
+        return 0
+    fi
+    if [[ "$1 $2" == "rule add" ]]; then
+        if [[ "$*" =~ ^rule\ add\ from\ ([^[:space:]]+)\ ipproto\ tcp\ sport\ ([0-9]+)\ table\ main\ pref\ 32500$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local prt="${BASH_REMATCH[2]}"
+            EVENTS+="ip_add:${src}:${prt}"$'\n'
+            RULES+=$'32500:\tfrom '"${src}"$' ipproto tcp sport '"${prt}"$' lookup main\n'
+            return 0
+        fi
+        case "$*" in
+            "rule add from "*" blackhole pref 32765")
+                RULES+=$'32765:\tfrom '"$4"$' blackhole\n'
+                return 0
+                ;;
+            "rule add from "*" to "*" table main pref 32500")
+                RULES+=$'32500:\tfrom '"$4"$' to '"$6"$' lookup main\n'
+                return 0
+                ;;
+            "rule add from "*" table 51820 pref 32764")
+                RULES+=$'32764:\tfrom '"$4"$' lookup 51820\n'
+                return 0
+                ;;
+            *) return 1 ;;
+        esac
+    fi
+    if [[ "$1 $2" == "rule del" ]]; then
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ ipproto\ (tcp|6|ipproto-6)\ sport\ ([0-9]+(-[0-9]+)?)\ (table|lookup)\ main\ pref\ 32500$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local prt="${BASH_REMATCH[3]}"
+            EVENTS+="ip_del:${src}:${prt}"$'\n'
+            RULES="$(printf '%s' "${RULES}" | grep -vE "^32500:[[:space:]]+from[[:space:]]+${src//./\\.}(/32)?[[:space:]]+ipproto[[:space:]]+(tcp|6|ipproto-6)[[:space:]]+sport[[:space:]]+${prt}[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$)" || true)"
+            if [ -n "${RULES}" ]; then RULES+=$'\n'; fi
+            return 0
+        fi
+        return 0
+    fi
+    if [[ "$*" == "-4 addr show dev "* ]]; then
+        printf '    inet 10.9.0.2/24 scope global %s\n' "${WG_IFACE}"
+        return 0
+    fi
+    if [[ "$1" == "route" ]]; then
+        return 0
+    fi
+    return 0
+}
+
+iptables() {
+    local tbl="filter"
+    if [ "$1" = "-t" ]; then
+        tbl="$2"
+        shift 2
+    fi
+    local op="$1"
+    local chain="$2"
+    shift 2
+    if [ "${op}" = "-S" ] && [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+        printf '%s' "${FWD_RULES}"
+        return 0
+    fi
+    if [ "${op}" = "-C" ] && [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+        local rule="-A ${chain} $*"
+        printf '%s' "${FWD_RULES}" | grep -qxF -- "${rule}"
+        return $?
+    fi
+    if [ "${op}" = "-I" ] && [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+        if [ "${FAIL_GUARD_INSTALL}" = "1" ]; then
+            EVENTS+="ipt_add_fail"$'\n'
+            return 1
+        fi
+        if [[ "$1" =~ ^[0-9]+$ ]]; then
+            shift
+        fi
+        local rule="-A ${chain} $*"
+        if [[ "${rule}" =~ -s\ ([^[:space:]]+)\ .*\ --sport\ ([0-9]+)\ .*\ tunnelsats-rpc-reply-only ]]; then
+            EVENTS+="ipt_add:${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"$'\n'
+        fi
+        FWD_RULES="${rule}"$'\n'"${FWD_RULES}"
+        return 0
+    fi
+    return 0
+}
+
+# 1a. If iptables -I FORWARD fails, ZERO pref 32500 sport rules are installed
+FAIL_GUARD_INSTALL=1
+RPC_BYPASS_PORTS_NORMALIZED="8080,10009"
+LAST_ERROR=""
+if ensure_rpc_bypass_rules_for_source "10.21.21.9"; then exit 1; fi
+[[ "${LAST_ERROR}" == *"Failed to install reply-only FORWARD guard for 10.21.21.9 sport 8080"* ]]
+[[ "${RULES}" != *"sport"* ]]
+[[ "${EVENTS}" == $'ipt_add_fail\n' ]]
+
+# 1b. Normal Secure Mode ensure_policy_routing installs guard BEFORE sport rule for every port
+FAIL_GUARD_INSTALL=0
+RULES=""
+FWD_RULES=""
+EVENTS=""
+K3S_MODE="false"
+SECURE_MODE="true"
+TARGET_IMPL="lnd"
+DOCKER_TARGET_IP="10.21.21.9"
+LN_TARGET_PORT="9735"
+FORWARDING_PORT="19735"
+RPC_BYPASS_PORTS="8080,10009"
+ensure_policy_routing
+expected_events=$'ipt_add:10.21.21.9:8080\nip_add:10.21.21.9:8080\nipt_add:10.21.21.9:10009\nip_add:10.21.21.9:10009\n'
+[[ "${EVENTS}" == "${expected_events}" ]]
+
+# --- 2. cleanup_dataplane --keep-tunnel prunes unguarded sport rules and preserves guarded ones ---
+# Keep guard ONLY for 10.21.21.9:8080; omit guard for 10.21.21.9:10009 and 10.9.9.9:2106
+K3S_MODE="false"
+SECURE_MODE="false"
+DOCKER_TARGET_IP="10.9.9.9"
+MANAGED_DOCKER_IPV4_ENDPOINTS=(
+    "10.9.9.9|10.9.9.0/25|10.9.9.1|1|101"
+    "10.21.21.9|10.21.0.0/16|10.21.0.1|0|100"
+)
+DOCKER_POLICY_STATE_LOADED="true"
+persist_managed_docker_policy_state
+
+RULES=$'32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main\n32500:\tfrom 10.21.21.9 ipproto tcp sport 10009 lookup main\n32500:\tfrom 10.9.9.9 ipproto tcp sport 2106 lookup main\n32765:\tfrom 10.9.9.9 blackhole\n32765:\tfrom 10.21.21.9 blackhole\n'
+FWD_RULES=$'-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 8080 -m conntrack --ctstate NEW,INVALID -m comment --comment tunnelsats-rpc-reply-only -j DROP\n'
+EVENTS=""
+
+remove_tagged_iptables_rules() {
+    local tbl="$1" chain="$2" tag="$3"
+    EVENTS+="rm_ipt:${tbl}:${chain}:${tag}"$'\n'
+    if [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+        FWD_RULES="$(printf '%s' "${FWD_RULES}" | grep -vF "${tag}" || true)"
+        if [ -n "${FWD_RULES}" ]; then FWD_RULES+=$'\n'; fi
+    fi
+    return 0
+}
+
+cleanup_dataplane "--keep-tunnel"
+# Guarded 10.21.21.9:8080 is preserved; unguarded 10.21.21.9:10009 and 10.9.9.9:2106 are deleted
+[[ "${RULES}" == *"from 10.21.21.9 ipproto tcp sport 8080 lookup main"* ]]
+[[ "${RULES}" != *"sport 10009"* ]]
+[[ "${RULES}" != *"sport 2106"* ]]
+[[ "${FWD_RULES}" == *"tunnelsats-rpc-reply-only"* ]]
+[[ "${EVENTS}" != *"rm_ipt:filter:FORWARD:tunnelsats-rpc-reply-only"* ]]
+
+# --- 3. Full cleanup_dataplane deletes pref 32500 sport rules BEFORE removing tunnelsats-rpc-reply-only ---
+EVENTS=""
+cleanup_dataplane
+[[ "${RULES}" != *"sport"* ]]
+[[ "${FWD_RULES}" != *"tunnelsats-rpc-reply-only"* ]]
+ip_del_line="$(printf '%s' "${EVENTS}" | grep -n '^ip_del:10.21.21.9:8080$' | head -n 1 | cut -d: -f1)"
+rm_guard_line="$(printf '%s' "${EVENTS}" | grep -n '^rm_ipt:filter:FORWARD:tunnelsats-rpc-reply-only$' | head -n 1 | cut -d: -f1)"
+[[ -n "${ip_del_line}" && -n "${rm_guard_line}" ]]
+[[ "${ip_del_line}" -lt "${rm_guard_line}" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
 
 
 

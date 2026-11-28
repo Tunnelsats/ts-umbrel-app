@@ -6431,6 +6431,62 @@ remove_rpc_bypass_rules_for_source() {
     return 0
 }
 
+rpc_reply_only_guard_exists() {
+    local source="$1"
+    local port="$2"
+
+    iptables -C FORWARD -s "${source}" ! -o "${WG_IFACE}" -p tcp --sport "${port}" \
+        -m conntrack --ctstate NEW,INVALID \
+        -m comment --comment "tunnelsats-rpc-reply-only" -j DROP 2>/dev/null
+}
+
+ensure_rpc_reply_only_guard_for_source_port() {
+    local source="$1"
+    local port="$2"
+
+    if rpc_reply_only_guard_exists "${source}" "${port}"; then
+        return 0
+    fi
+
+    if ! iptables -I FORWARD 1 -s "${source}" ! -o "${WG_IFACE}" -p tcp --sport "${port}" \
+        -m conntrack --ctstate NEW,INVALID \
+        -m comment --comment "tunnelsats-rpc-reply-only" -j DROP >/dev/null 2>&1; then
+        LAST_ERROR="Failed to install reply-only FORWARD guard for ${source} sport ${port}"
+        return 1
+    fi
+
+    if ! rpc_reply_only_guard_exists "${source}" "${port}"; then
+        LAST_ERROR="Reply-only FORWARD guard for ${source} sport ${port} was not installed"
+        return 1
+    fi
+
+    return 0
+}
+
+prune_unguarded_rpc_bypass_rules_for_source() {
+    local source="$1"
+    local escaped_source="${source//./\\.}"
+    local rule_line
+    local rule_port
+    local changed=0
+
+    while IFS= read -r rule_line; do
+        [ -n "${rule_line}" ] || continue
+        if [[ "${rule_line}" =~ ^32500:[[:space:]]+from[[:space:]]+${escaped_source}(/32)?[[:space:]]+ipproto[[:space:]]+(tcp|6|ipproto-6)[[:space:]]+sport[[:space:]]+([0-9]+(-[0-9]+)?)[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$) ]]; then
+            rule_port="${BASH_REMATCH[3]}"
+            if [[ ! "${rule_port}" =~ ^[0-9]+$ ]] || ! rpc_reply_only_guard_exists "${source}" "${rule_port}"; then
+                ip rule del from "${source}" ipproto tcp sport "${rule_port}" table main pref 32500 >/dev/null 2>&1 \
+                    || delete_policy_rule_line "${rule_line}" \
+                    || true
+                changed=1
+            fi
+        fi
+    done < <(ip rule show pref 32500 2>/dev/null || true)
+
+    RPC_BYPASS_CHANGED="${changed}"
+    return 0
+}
+
 ensure_rpc_bypass_rules_for_source() {
     local source="$1"
     local changed=0
@@ -6438,6 +6494,7 @@ ensure_rpc_bypass_rules_for_source() {
     local pref_rules
     local -a ports=()
 
+    # First sweep stale pref 32500 sport rules before any guard cleanup.
     remove_rpc_bypass_rules_for_source "${source}" "${RPC_BYPASS_PORTS_NORMALIZED}"
     if [ "${RPC_BYPASS_CHANGED}" = "1" ]; then
         changed=1
@@ -6449,6 +6506,15 @@ ensure_rpc_bypass_rules_for_source() {
 
     pref_rules="$(ip rule show pref 32500 2>/dev/null || true)"
     for port in "${ports[@]}"; do
+        # Strict fail-closed ordering: install and verify the reply-only
+        # FORWARD DROP guard BEFORE admitting the pref 32500 sport bypass rule.
+        if ! rpc_reply_only_guard_exists "${source}" "${port}"; then
+            if ! ensure_rpc_reply_only_guard_for_source_port "${source}" "${port}"; then
+                return 1
+            fi
+            changed=1
+        fi
+
         if ! rpc_bypass_rules_text_has_port "${pref_rules}" "${source}" "${port}"; then
             if ! ip rule add from "${source}" ipproto tcp sport "${port}" table main pref 32500 >/dev/null 2>&1; then
                 pref_rules="$(ip rule show pref 32500 2>/dev/null || true)"
@@ -6632,17 +6698,53 @@ ensure_rpc_reply_only_forward_rules() {
 
     if [ "${needs_sync}" -eq 1 ]; then
         log INFO "Syncing FORWARD RPC reply-only guard rules"
-        remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
-        for src in "${guard_sources[@]}"; do
-            for port in "${guard_ports[@]}"; do
-                if ! iptables -I FORWARD 1 -s "${src}" ! -o "${WG_IFACE}" -p tcp --sport "${port}" \
-                    -m conntrack --ctstate NEW,INVALID \
-                    -m comment --comment "tunnelsats-rpc-reply-only" -j DROP; then
-                    LAST_ERROR="Failed to add FORWARD RPC reply-only guard for ${src} sport ${port}"
-                    return 1
-                fi
+        if [ "${expected_count}" -eq 0 ]; then
+            remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
+        else
+            # First ensure every expected guard exists so active pref 32500
+            # sport rules never experience an unguarded window while stale
+            # guards are pruned.
+            for src in "${guard_sources[@]}"; do
+                for port in "${guard_ports[@]}"; do
+                    if ! ensure_rpc_reply_only_guard_for_source_port "${src}" "${port}"; then
+                        return 1
+                    fi
+                done
             done
-        done
+
+            current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
+            if [ "${current_count}" -ne "${expected_count}" ]; then
+                local rule_line del_rule keep_rule
+                while IFS= read -r rule_line; do
+                    [ -n "${rule_line}" ] || continue
+                    keep_rule=0
+                    for src in "${guard_sources[@]}"; do
+                        for port in "${guard_ports[@]}"; do
+                            if [[ "${rule_line}" == *"-s ${src}"* ]] && [[ "${rule_line}" == *"--sport ${port} "* ]]; then
+                                keep_rule=1
+                                break 2
+                            fi
+                        done
+                    done
+                    if [ "${keep_rule}" -eq 0 ]; then
+                        del_rule=$(printf '%s\n' "${rule_line}" | sed -e 's/^-A /-D /' -e 's/^-I /-D /')
+                        iptables -t filter ${del_rule} >/dev/null 2>&1 || true
+                    fi
+                done < <(iptables -S FORWARD 2>/dev/null | grep "tunnelsats-rpc-reply-only" || true)
+
+                current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
+                if [ "${current_count}" -ne "${expected_count}" ]; then
+                    remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
+                    for src in "${guard_sources[@]}"; do
+                        for port in "${guard_ports[@]}"; do
+                            if ! ensure_rpc_reply_only_guard_for_source_port "${src}" "${port}"; then
+                                return 1
+                            fi
+                        done
+                    done
+                fi
+            fi
+        fi
         RPC_REPLY_GUARD_CHANGED="1"
     fi
 
@@ -10033,7 +10135,6 @@ cleanup_dataplane() {
     remove_tagged_iptables_rules filter FORWARD "tunnelsats-forward-out"
     if [ "${keep_tunnel}" = false ]; then
         remove_tagged_iptables_rules filter FORWARD "tunnelsats-k3s-egress-guard"
-        remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
     fi
     cleanup_legacy_connmark_mangle_rules
 
@@ -10059,6 +10160,8 @@ cleanup_dataplane() {
                 remove_rpc_bypass_rules_for_source "${cleanup_ip}"
                 ip rule del from "${cleanup_ip}" blackhole pref "${KILL_SWITCH_PREF}" >/dev/null 2>&1 || true
                 ip rule del from "${cleanup_ip}" blackhole pref 32765 >/dev/null 2>&1 || true
+            else
+                prune_unguarded_rpc_bypass_rules_for_source "${cleanup_ip}"
             fi
         done
 
@@ -10081,6 +10184,8 @@ cleanup_dataplane() {
                    ip rule show pref 32764 2>/dev/null | grep -Fq -- "from ${managed_source}"; then
                     remaining_docker_endpoints+=("${managed_endpoint}")
                 fi
+            else
+                prune_unguarded_rpc_bypass_rules_for_source "${managed_source}"
             fi
         done
         if [ "${keep_tunnel}" = false ] && [ "${DOCKER_POLICY_STATE_LOADED}" = "true" ]; then
@@ -10110,6 +10215,9 @@ cleanup_dataplane() {
     fi
 
     if [ "${keep_tunnel}" = false ]; then
+        # Reverse teardown order: remove tunnelsats-rpc-reply-only FORWARD
+        # guards ONLY AFTER all pref 32500 sport bypass rules are deleted.
+        remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
         cleanup_ipv6_containment
         if [ "${defer_wg_down}" = false ]; then
             ip route flush table 51820 >/dev/null 2>&1 || true
