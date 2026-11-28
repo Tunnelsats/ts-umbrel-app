@@ -1715,17 +1715,18 @@ function deriveStatusFlags(data) {
     const hasNode = lndDetected || clnDetected;
     const routingActive = targetImpl === 'cln' ? status.cln_routing_active === true : status.lnd_routing_active === true;
     const rulesSynced = status.rules_synced === true;
+    const decommissioned = status.decommissioned === true;
     const dnsProtected = status.dataplane_mode !== 'k3s' || status.dns_protected !== false;
-    const targetSwitchPending = status.target_switch_pending === true;
+    const targetSwitchPending = !decommissioned && status.target_switch_pending === true;
     const dataplaneError = typeof status.last_error === 'string' && status.last_error.trim() !== ''
         ? status.last_error.trim()
         : (targetSwitchPending
             ? 'Lightning target switch is pending dataplane reconciliation.'
-            : (hasNode && (!rulesSynced || !dnsProtected) ? 'Dataplane protection is not fully synced.' : ''));
-    const isProtected = vpnActive && hasNode && routingActive && rulesSynced && dnsProtected && !dataplaneError;
+            : (!decommissioned && hasNode && (!rulesSynced || !dnsProtected) ? 'Dataplane protection is not fully synced.' : ''));
+    const isProtected = !decommissioned && vpnActive && hasNode && routingActive && rulesSynced && dnsProtected && !dataplaneError;
     return {
         vpnActive, lndDetected, clnDetected, targetImpl, hasNode, routingActive,
-        rulesSynced, dnsProtected, targetSwitchPending, dataplaneError, isProtected
+        rulesSynced, decommissioned, dnsProtected, targetSwitchPending, dataplaneError, isProtected
     };
 }
 
@@ -1793,7 +1794,7 @@ async function fetchStatus() {
 
         const {
             vpnActive, targetImpl, hasNode, routingActive,
-            rulesSynced, targetSwitchPending, dataplaneError, isProtected
+            rulesSynced, targetSwitchPending, decommissioned, dataplaneError, isProtected
         } = deriveStatusFlags(data);
         const verificationSource = data.announcement_verification_source || null;
         const isConfigFileVerification = verificationSource === 'config_file';
@@ -2004,7 +2005,7 @@ async function fetchStatus() {
         } else if (!vpnActive) {
             badgeState = BADGE_STATES.offline;
             if (txtRoutingStatus) txtRoutingStatus.textContent = "VPN Disconnected";
-        } else if (!routingActive) {
+        } else if (decommissioned || !routingActive) {
             badgeState = BADGE_STATES.unsecured;
             if (txtRoutingStatus) txtRoutingStatus.textContent = "Hybrid Lightning Connectivity";
             if (btnDashEnable) btnDashEnable.classList.remove('hidden');

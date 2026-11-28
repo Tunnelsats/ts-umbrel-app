@@ -887,3 +887,67 @@ def test_widgets_report_blocked_when_verification_pending_coexists_with_kill_swi
         assert overview_widget["progressLabel"] == "Fail-closed block active"
 
 
+def test_widgets_decommissioned_returns_setup_not_syncing_even_if_target_switch_pending():
+    """Defense in depth: decommissioned state must classify as Setup, never Syncing."""
+    from widgets import classify_widget_shield
+
+    payload = {
+        "vpn_active": True,
+        "wg_status": "Connected",
+        "target_impl": "lnd",
+        "lnd_detected": True,
+        "lnd_routing_active": False,
+        "rules_synced": False,
+        "decommissioned": True,
+        "target_switch_pending": True,
+        "server_domain": "us3.tunnelsats.com",
+        "announcement_conflicts": [],
+        "announcement_diagnostics": [],
+    }
+    state_key, shield_title, badge_text, node_short = classify_widget_shield(payload)
+    assert state_key == "setup"
+    assert shield_title == "LND Shield"
+    assert badge_text == "🟠 Setup"
+    assert node_short == "LND"
+
+
+def test_widgets_decommissioned_ignores_stale_conflicts_and_verification_pending():
+    """Decommissioned state must never render Conflict or Syncing even with stale lnd.conf entries."""
+    from widgets import classify_widget_shield
+
+    base = {
+        "target_impl": "lnd",
+        "lnd_detected": True,
+        "lnd_routing_active": True,
+        "rules_synced": False,
+        "decommissioned": True,
+        "server_domain": "us3.tunnelsats.com",
+        "announcement_verification_required": True,
+        "announcement_verified": False,
+        "announcement_conflicts": [{"kind": "stale_externalip"}],
+        "announcement_diagnostics": [{"code": "stale_externalip"}],
+    }
+    # VPN still up -> Setup (not Conflict)
+    state_key, _, badge_text, _ = classify_widget_shield({**base, "vpn_active": True, "wg_status": "Connected"})
+    assert state_key == "setup"
+    assert badge_text == "🟠 Setup"
+
+    # VPN down -> Offline (not Conflict)
+    state_key, _, badge_text, _ = classify_widget_shield({**base, "vpn_active": False, "wg_status": "Disconnected"})
+    assert state_key == "offline"
+    assert badge_text == "🔴 Offline"
+
+    # Only verification pending with VPN up -> Setup (not Syncing)
+    pending_payload = {
+        **base,
+        "vpn_active": True,
+        "wg_status": "Connected",
+        "announcement_conflicts": [],
+        "announcement_diagnostics": [{"code": "verification-pending"}],
+    }
+    state_key, _, badge_text, _ = classify_widget_shield(pending_payload)
+    assert state_key == "setup"
+    assert badge_text == "🟠 Setup"
+
+
+

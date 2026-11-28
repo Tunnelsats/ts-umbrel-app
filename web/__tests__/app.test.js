@@ -3152,3 +3152,93 @@ describe('Cross-grade recovery banner (Community -> Official Secure Mode safety 
         expect(banner.classList.contains('hidden')).toBe(true);
     });
 });
+
+describe('Post-decommission status handling & RPC bypass FAQ (#205)', () => {
+    function mockStatus(payload) {
+        global.fetch = csrfFetchMock((url) => {
+            if (url === '/api/local/status') {
+                return Promise.resolve({ ok: true, json: () => Promise.resolve(payload) });
+            }
+            return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+        });
+    }
+
+    beforeEach(() => {
+        setupDOM();
+        mockStatus({ vpn_active: false, decommissioned: true, rules_synced: false, notices: { banners: [] } });
+        evalScript();
+    });
+
+    test('decommissioned state with rules_synced=false does not render Dataplane Blocked', async () => {
+        mockStatus({
+            vpn_active: false,
+            wg_status: 'Disconnected',
+            lnd_detected: true,
+            cln_detected: false,
+            lnd_routing_active: false,
+            cln_routing_active: false,
+            target_impl: 'lnd',
+            target_switch_pending: false,
+            rules_synced: false,
+            decommissioned: true,
+            last_error: null,
+            last_error_code: null,
+            announcement_conflicts: [],
+            announcement_diagnostics: [],
+            notices: { banners: [] }
+        });
+
+        await window.fetchStatus();
+
+        expect(document.getElementById('statusBadge').textContent).toBe('Tunnel Down');
+        expect(document.getElementById('txt-routing-status').textContent).not.toBe('Dataplane Blocked');
+        expect(document.getElementById('txt-routing-status').textContent).toBe('VPN Disconnected');
+        expect(document.getElementById('txt-routing-error').classList.contains('hidden')).toBe(true);
+    });
+
+    test('decommissioned state with vpn_active=true and routingActive=true does not render false-green Node Routing Secured', async () => {
+        mockStatus({
+            vpn_active: true,
+            wg_status: 'Connected',
+            lnd_detected: true,
+            cln_detected: false,
+            lnd_routing_active: true,
+            cln_routing_active: false,
+            target_impl: 'lnd',
+            target_switch_pending: false,
+            rules_synced: false,
+            decommissioned: true,
+            last_error: null,
+            last_error_code: null,
+            announcement_conflicts: [],
+            announcement_diagnostics: [],
+            notices: { banners: [] }
+        });
+
+        await window.fetchStatus();
+
+        expect(document.getElementById('statusBadge').textContent).not.toBe('Protected');
+        expect(document.getElementById('txt-routing-status').textContent).not.toBe('Node Routing Secured');
+        expect(document.getElementById('txt-routing-status').textContent).toBe('Hybrid Lightning Connectivity');
+        expect(document.getElementById('badge-routing').textContent).toBe('Unsecured');
+    });
+
+    test('in-app FAQ #9 documents default RPC bypass ports and RPC_BYPASS_PORTS .env override', () => {
+        const tocLink = document.querySelector('#faq-toc a[data-scroll-to="faq-9"]');
+        const faq9 = document.getElementById('faq-9');
+
+        expect(tocLink).not.toBeNull();
+        expect(faq9).not.toBeNull();
+        expect(faq9.textContent).toContain('RPC_BYPASS_PORTS');
+        expect(faq9.textContent).toContain('8080');
+        expect(faq9.textContent).toContain('10009');
+        expect(faq9.textContent).toContain('2106');
+        expect(faq9.textContent).toContain('2107');
+        expect(faq9.textContent).toContain('2110');
+        expect(faq9.textContent).toContain('Zeus');
+        expect(faq9.textContent).toContain('Tailscale');
+        expect(faq9.textContent).toContain('rp_filter=2');
+        expect(faq9.textContent).not.toContain('\u2014');
+        expect(tocLink.textContent).not.toContain('\u2014');
+    });
+});

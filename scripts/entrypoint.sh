@@ -85,6 +85,9 @@ export TUNNELSATS_K8S_NODE_NAME="${TUNNELSATS_K8S_NODE_NAME:-}"
 # These are the default k3s pod/service CIDRs; custom clusters must override
 # this with their exact internal CIDRs.
 export K3S_BYPASS_CIDRS="${K3S_BYPASS_CIDRS:-10.42.0.0/16,10.43.0.0/16}"
+export RPC_BYPASS_PORTS="${RPC_BYPASS_PORTS:-}"
+PROC_SYS_NET_IPV4_CONF_DIR="${PROC_SYS_NET_IPV4_CONF_DIR:-/proc/sys/net/ipv4/conf}"
+PROC_SYS_NET_IPV4_LOCAL_PORT_RANGE="${PROC_SYS_NET_IPV4_LOCAL_PORT_RANGE:-/proc/sys/net/ipv4/ip_local_port_range}"
 export K3S_POD_CIDRS="${K3S_POD_CIDRS:-}"
 export K3S_IPV6_BYPASS_CIDRS="${K3S_IPV6_BYPASS_CIDRS:-}"
 export K3S_IPV6_POD_CIDRS="${K3S_IPV6_POD_CIDRS:-}"
@@ -295,6 +298,9 @@ POLICY_CHANGED="0"
 NAT_CHANGED="0"
 K3S_DNS_CHANGED="0"
 K3S_BYPASS_CIDRS_NORMALIZED=""
+RPC_BYPASS_PORTS_NORMALIZED=""
+RPC_BYPASS_CHANGED="0"
+RPC_REPLY_GUARD_CHANGED="0"
 K3S_IPV6_QUARANTINE_CIDR=""
 K3S_POD_API_QUERY_OK="false"
 K3S_CANDIDATE_POD_IPS=""
@@ -408,6 +414,7 @@ write_state() {
         --arg docker_network_subnet "${DOCKER_NETWORK_SUBNET}" \
         --arg bridge_name "${BRIDGE_NAME:-}" \
         --arg k3s_bypass_cidrs "${K3S_BYPASS_CIDRS_NORMALIZED:-}" \
+        --arg rpc_bypass_ports "${RPC_BYPASS_PORTS_NORMALIZED:-}" \
         --arg last_reconcile_at "$(date -u +%FT%TZ)" \
         '{
             dataplane_mode: $dataplane_mode,
@@ -428,6 +435,12 @@ write_state() {
                 if $k3s_bypass_cidrs == ""
                 then []
                 else ($k3s_bypass_cidrs | split(","))
+                end
+            ),
+            rpc_bypass_ports: (
+                if $rpc_bypass_ports == ""
+                then []
+                else ($rpc_bypass_ports | split(",") | map(tonumber))
                 end
             ),
             last_reconcile_at: $last_reconcile_at,
@@ -6276,6 +6289,536 @@ print(",".join(str(network) for network in sorted(
     return 0
 }
 
+normalize_rpc_bypass_ports() {
+    local normalized
+    local validation_error
+
+    if ! normalized="$(
+        RPC_BYPASS_PORTS_VALUE="${RPC_BYPASS_PORTS:-}" \
+        RPC_TARGET_IMPL="${TARGET_IMPL:-}" \
+        RPC_DOCKER_TARGET_IP="${DOCKER_TARGET_IP:-}" \
+        RPC_UMBREL_LND_IP="${UMBREL_LND_IP:-}" \
+        RPC_UMBREL_CLN_IP="${UMBREL_CLN_IP:-}" \
+        RPC_LN_TARGET_PORT="${LN_TARGET_PORT:-}" \
+        RPC_FORWARDING_PORT="${FORWARDING_PORT:-}" \
+        RPC_LOCAL_PORT_RANGE_PATH="${PROC_SYS_NET_IPV4_LOCAL_PORT_RANGE:-/proc/sys/net/ipv4/ip_local_port_range}" \
+        python3 -c '
+import os
+import re
+
+raw = os.environ.get("RPC_BYPASS_PORTS_VALUE", "").strip()
+target_impl = os.environ.get("RPC_TARGET_IMPL", "").strip().lower()
+target_ip = os.environ.get("RPC_DOCKER_TARGET_IP", "").strip()
+umbrel_lnd_ip = os.environ.get("RPC_UMBREL_LND_IP", "").strip()
+umbrel_cln_ip = os.environ.get("RPC_UMBREL_CLN_IP", "").strip()
+
+if not raw:
+    if target_impl == "lnd":
+        raw = "8080,10009"
+    elif target_impl == "cln":
+        raw = "2106,2107,2110"
+    elif umbrel_lnd_ip and target_ip == umbrel_lnd_ip:
+        raw = "8080,10009"
+    elif umbrel_cln_ip and target_ip == umbrel_cln_ip:
+        raw = "2106,2107,2110"
+    else:
+        print("")
+        raise SystemExit(0)
+elif raw.lower() in ("none", "off"):
+    print("")
+    raise SystemExit(0)
+
+denied = {9735, 9736, 53}
+for env_name in ("RPC_LN_TARGET_PORT", "RPC_FORWARDING_PORT"):
+    val = os.environ.get(env_name, "").strip()
+    if val and re.fullmatch(r"[0-9]+", val, flags=re.ASCII):
+        denied.add(int(val, 10))
+
+ephem_low, ephem_high = 32768, 60999
+range_path = os.environ.get("RPC_LOCAL_PORT_RANGE_PATH", "").strip()
+if range_path:
+    try:
+        with open(range_path, "r", encoding="utf-8") as fh:
+            parts = fh.read().strip().split()
+        if len(parts) == 2 and all(re.fullmatch(r"[0-9]+", p, flags=re.ASCII) for p in parts):
+            lo, hi = int(parts[0], 10), int(parts[1], 10)
+            if 1 <= lo <= hi <= 65535:
+                ephem_low, ephem_high = lo, hi
+    except OSError:
+        pass
+
+tokens = [t for t in re.split(r"[\s,]+", raw) if t]
+if not tokens:
+    raise SystemExit("no valid ports specified")
+
+ports = set()
+for token in tokens:
+    if not re.fullmatch(r"[0-9]+", token, flags=re.ASCII):
+        raise SystemExit(f"invalid port token {token!r}")
+    port = int(token, 10)
+    if port < 1 or port > 65535:
+        raise SystemExit(f"port {port} out of range 1..65535")
+    if port in denied:
+        raise SystemExit(f"port {port} is forbidden (P2P/DNS/forwarding port)")
+    if ephem_low <= port <= ephem_high:
+        raise SystemExit(f"port {port} overlaps host ephemeral port range ({ephem_low}-{ephem_high})")
+    ports.add(port)
+
+print(",".join(str(p) for p in sorted(ports)))
+' 2>&1
+    )"; then
+        validation_error="${normalized//$'\n'/ }"
+        LAST_ERROR="Invalid RPC_BYPASS_PORTS: ${validation_error}"
+        RPC_BYPASS_PORTS_NORMALIZED=""
+        return 1
+    fi
+
+    RPC_BYPASS_PORTS_NORMALIZED="${normalized}"
+    return 0
+}
+
+rpc_bypass_rule_matches_line() {
+    local rule_line="$1"
+    local source="$2"
+    local port="$3"
+    local escaped_source="${source//./\\.}"
+
+    [[ "${rule_line}" =~ ^32500:[[:space:]]+from[[:space:]]+${escaped_source}(/32)?[[:space:]]+ipproto[[:space:]]+(tcp|6|ipproto-6)[[:space:]]+sport[[:space:]]+${port}[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$) ]]
+}
+
+rpc_bypass_rules_text_has_port() {
+    local pref_rules="$1"
+    local source="$2"
+    local port="$3"
+    local rule_line
+
+    while IFS= read -r rule_line; do
+        [ -n "${rule_line}" ] || continue
+        if rpc_bypass_rule_matches_line "${rule_line}" "${source}" "${port}"; then
+            return 0
+        fi
+    done <<< "${pref_rules}"
+    return 1
+}
+
+remove_rpc_bypass_rules_for_source() {
+    local source="$1"
+    local allowed_csv="${2:-}"
+    local escaped_source="${source//./\\.}"
+    local rule_line
+    local rule_port
+    local allowed_wrapped=""
+    local changed=0
+
+    if [ -n "${allowed_csv}" ]; then
+        allowed_wrapped=",${allowed_csv},"
+    fi
+
+    while IFS= read -r rule_line; do
+        [ -n "${rule_line}" ] || continue
+        if [[ "${rule_line}" =~ ^32500:[[:space:]]+from[[:space:]]+${escaped_source}(/32)?[[:space:]]+ipproto[[:space:]]+(tcp|6|ipproto-6)[[:space:]]+sport[[:space:]]+([0-9]+(-[0-9]+)?)[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$) ]]; then
+            rule_port="${BASH_REMATCH[3]}"
+            if [ -z "${allowed_wrapped}" ] || [[ "${allowed_wrapped}" != *",${rule_port},"* ]]; then
+                ip rule del from "${source}" ipproto tcp sport "${rule_port}" table main pref 32500 >/dev/null 2>&1 \
+                    || delete_policy_rule_line "${rule_line}" \
+                    || true
+                changed=1
+            fi
+        fi
+    done < <(ip rule show pref 32500 2>/dev/null || true)
+
+    RPC_BYPASS_CHANGED="${changed}"
+    return 0
+}
+
+rpc_reply_only_guard_exists() {
+    local source="$1"
+    local port="$2"
+
+    iptables -C FORWARD -s "${source}" ! -o "${WG_IFACE}" -p tcp --sport "${port}" \
+        -m conntrack --ctstate NEW,INVALID \
+        -m comment --comment "tunnelsats-rpc-reply-only" -j DROP 2>/dev/null
+}
+
+ensure_rpc_reply_only_guard_for_source_port() {
+    local source="$1"
+    local port="$2"
+
+    if rpc_reply_only_guard_exists "${source}" "${port}"; then
+        return 0
+    fi
+
+    if ! iptables -I FORWARD 1 -s "${source}" ! -o "${WG_IFACE}" -p tcp --sport "${port}" \
+        -m conntrack --ctstate NEW,INVALID \
+        -m comment --comment "tunnelsats-rpc-reply-only" -j DROP >/dev/null 2>&1; then
+        LAST_ERROR="Failed to install reply-only FORWARD guard for ${source} sport ${port}"
+        return 1
+    fi
+
+    if ! rpc_reply_only_guard_exists "${source}" "${port}"; then
+        LAST_ERROR="Reply-only FORWARD guard for ${source} sport ${port} was not installed"
+        return 1
+    fi
+
+    return 0
+}
+
+prune_unguarded_rpc_bypass_rules_for_source() {
+    local source="$1"
+    local escaped_source="${source//./\\.}"
+    local rule_line
+    local rule_port
+    local changed=0
+
+    while IFS= read -r rule_line; do
+        [ -n "${rule_line}" ] || continue
+        if [[ "${rule_line}" =~ ^32500:[[:space:]]+from[[:space:]]+${escaped_source}(/32)?[[:space:]]+ipproto[[:space:]]+(tcp|6|ipproto-6)[[:space:]]+sport[[:space:]]+([0-9]+(-[0-9]+)?)[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$) ]]; then
+            rule_port="${BASH_REMATCH[3]}"
+            if [[ ! "${rule_port}" =~ ^[0-9]+$ ]] || ! rpc_reply_only_guard_exists "${source}" "${rule_port}"; then
+                ip rule del from "${source}" ipproto tcp sport "${rule_port}" table main pref 32500 >/dev/null 2>&1 \
+                    || delete_policy_rule_line "${rule_line}" \
+                    || true
+                changed=1
+            fi
+        fi
+    done < <(ip rule show pref 32500 2>/dev/null || true)
+
+    RPC_BYPASS_CHANGED="${changed}"
+    return 0
+}
+
+ensure_rpc_bypass_rules_for_source() {
+    local source="$1"
+    local changed=0
+    local port
+    local pref_rules
+    local -a ports=()
+
+    # First sweep stale pref 32500 sport rules before any guard cleanup.
+    remove_rpc_bypass_rules_for_source "${source}" "${RPC_BYPASS_PORTS_NORMALIZED}"
+    if [ "${RPC_BYPASS_CHANGED}" = "1" ]; then
+        changed=1
+    fi
+
+    if [ -n "${RPC_BYPASS_PORTS_NORMALIZED}" ]; then
+        IFS=',' read -r -a ports <<< "${RPC_BYPASS_PORTS_NORMALIZED}"
+    fi
+
+    pref_rules="$(ip rule show pref 32500 2>/dev/null || true)"
+    for port in "${ports[@]}"; do
+        # Strict fail-closed ordering: install and verify the reply-only
+        # FORWARD DROP guard BEFORE admitting the pref 32500 sport bypass rule.
+        if ! rpc_reply_only_guard_exists "${source}" "${port}"; then
+            if ! ensure_rpc_reply_only_guard_for_source_port "${source}" "${port}"; then
+                return 1
+            fi
+            changed=1
+        fi
+
+        if ! rpc_bypass_rules_text_has_port "${pref_rules}" "${source}" "${port}"; then
+            if ! ip rule add from "${source}" ipproto tcp sport "${port}" table main pref 32500 >/dev/null 2>&1; then
+                pref_rules="$(ip rule show pref 32500 2>/dev/null || true)"
+                if ! rpc_bypass_rules_text_has_port "${pref_rules}" "${source}" "${port}"; then
+                    LAST_ERROR="Failed to add RPC bypass rule for ${source} sport ${port}"
+                    return 1
+                fi
+            else
+                pref_rules="$(ip rule show pref 32500 2>/dev/null || true)"
+                if ! rpc_bypass_rules_text_has_port "${pref_rules}" "${source}" "${port}"; then
+                    LAST_ERROR="RPC bypass rule for ${source} sport ${port} was not installed"
+                    return 1
+                fi
+            fi
+            changed=1
+        fi
+    done
+
+    RPC_BYPASS_CHANGED="${changed}"
+    return 0
+}
+
+rpc_bypass_rules_are_synced_for_source() {
+    local source="$1"
+    local escaped_source="${source//./\\.}"
+    local pref_rules
+    local port
+    local rule_line
+    local rule_port
+    local expected_wrapped=""
+    local -a expected_ports=()
+
+    if [ -n "${RPC_BYPASS_PORTS_NORMALIZED}" ]; then
+        expected_wrapped=",${RPC_BYPASS_PORTS_NORMALIZED},"
+        IFS=',' read -r -a expected_ports <<< "${RPC_BYPASS_PORTS_NORMALIZED}"
+    fi
+
+    pref_rules="$(ip rule show pref 32500 2>/dev/null || true)"
+    for port in "${expected_ports[@]}"; do
+        if ! rpc_bypass_rules_text_has_port "${pref_rules}" "${source}" "${port}"; then
+            log WARN "rules_are_synced: RPC bypass for ${source} sport ${port} FAIL"
+            return 1
+        fi
+    done
+
+    while IFS= read -r rule_line; do
+        [ -n "${rule_line}" ] || continue
+        if [[ "${rule_line}" =~ ^32500:[[:space:]]+from[[:space:]]+${escaped_source}(/32)?[[:space:]]+ipproto[[:space:]]+(tcp|6|ipproto-6)[[:space:]]+sport[[:space:]]+([0-9]+(-[0-9]+)?)[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$) ]]; then
+            rule_port="${BASH_REMATCH[3]}"
+            if [ -z "${expected_wrapped}" ] || [[ "${expected_wrapped}" != *",${rule_port},"* ]]; then
+                log WARN "rules_are_synced: unexpected RPC bypass for ${source} sport ${rule_port}"
+                return 1
+            fi
+        fi
+    done <<< "${pref_rules}"
+
+    return 0
+}
+
+check_docker_bridge_rp_filter() {
+    if [[ "${K3S_MODE}" == "true" ]] || [[ "${SECURE_MODE}" == "true" ]]; then
+        return 0
+    fi
+    if [ -z "${RPC_BYPASS_PORTS_NORMALIZED:-}" ]; then
+        return 0
+    fi
+
+    local conf_dir="${PROC_SYS_NET_IPV4_CONF_DIR:-/proc/sys/net/ipv4/conf}"
+    local all_file="${conf_dir}/all/rp_filter"
+    local bridge_file=""
+    local all_raw=""
+    local bridge_raw=""
+    local all_val=0
+    local bridge_val=0
+    local found_any=0
+    local max_val=0
+
+    if [ -r "${all_file}" ]; then
+        all_raw="$(tr -d '[:space:]' < "${all_file}" 2>/dev/null || true)"
+        if [[ "${all_raw}" =~ ^[0-9]+$ ]]; then
+            all_val="${all_raw}"
+            found_any=1
+        fi
+    fi
+
+    if [ -n "${BRIDGE_NAME:-}" ]; then
+        bridge_file="${conf_dir}/${BRIDGE_NAME}/rp_filter"
+        if [ -r "${bridge_file}" ]; then
+            bridge_raw="$(tr -d '[:space:]' < "${bridge_file}" 2>/dev/null || true)"
+            if [[ "${bridge_raw}" =~ ^[0-9]+$ ]]; then
+                bridge_val="${bridge_raw}"
+                found_any=1
+            fi
+        fi
+    fi
+
+    if [ "${found_any}" -eq 0 ]; then
+        return 0
+    fi
+
+    max_val="${all_val}"
+    if [ "${bridge_val}" -gt "${max_val}" ]; then
+        max_val="${bridge_val}"
+    fi
+
+    if [ "${max_val}" -eq 1 ]; then
+        log WARN "Strict reverse-path filtering detected (all/rp_filter=${all_raw:-unknown}, ${BRIDGE_NAME:-bridge}/rp_filter=${bridge_raw:-unknown}); asymmetric non-local RPC replies on bypassed ports (${RPC_BYPASS_PORTS_NORMALIZED}) may be dropped. Consider running: sudo sysctl -w net.ipv4.conf.all.rp_filter=2"
+    fi
+
+    return 0
+}
+
+rpc_reply_only_guard_sources() {
+    if [[ "${K3S_MODE}" == "true" ]]; then
+        return 0
+    fi
+    if [[ "${SECURE_MODE}" == "true" ]]; then
+        if [ -n "${DOCKER_TARGET_IP:-}" ]; then
+            printf '%s\n' "${DOCKER_TARGET_IP}"
+        fi
+        return 0
+    fi
+
+    local entry source seen=","
+    local emitted=0
+    for entry in "${TARGET_IPV4_ENDPOINTS[@]}"; do
+        [ -n "${entry}" ] || continue
+        IFS='|' read -r source _ <<< "${entry}"
+        [ -n "${source}" ] || continue
+        if [[ "${seen}" != *",${source},"* ]]; then
+            seen+="${source},"
+            printf '%s\n' "${source}"
+            emitted=1
+        fi
+    done
+
+    if [ "${emitted}" -eq 0 ] && [ -n "${DOCKER_TARGET_IP:-}" ]; then
+        printf '%s\n' "${DOCKER_TARGET_IP}"
+    fi
+}
+
+ensure_rpc_reply_only_forward_rules() {
+    RPC_REPLY_GUARD_CHANGED="0"
+    if [[ "${K3S_MODE}" == "true" ]]; then
+        return 0
+    fi
+
+    if ! normalize_rpc_bypass_ports; then
+        return 1
+    fi
+
+    local -a guard_sources=()
+    local -a guard_ports=()
+    local src port expected_count current_count needs_sync=0
+
+    while IFS= read -r src; do
+        [ -n "${src}" ] && guard_sources+=("${src}")
+    done < <(rpc_reply_only_guard_sources)
+
+    if [ -n "${RPC_BYPASS_PORTS_NORMALIZED:-}" ]; then
+        IFS=',' read -r -a guard_ports <<< "${RPC_BYPASS_PORTS_NORMALIZED}"
+    fi
+
+    expected_count=$(( ${#guard_sources[@]} * ${#guard_ports[@]} ))
+    current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
+
+    if [ "${current_count}" -ne "${expected_count}" ]; then
+        needs_sync=1
+    elif [ "${expected_count}" -gt 0 ]; then
+        for src in "${guard_sources[@]}"; do
+            for port in "${guard_ports[@]}"; do
+                if ! iptables -C FORWARD -s "${src}" ! -o "${WG_IFACE}" -p tcp --sport "${port}" \
+                    -m conntrack --ctstate NEW,INVALID \
+                    -m comment --comment "tunnelsats-rpc-reply-only" -j DROP 2>/dev/null; then
+                    needs_sync=1
+                    break 2
+                fi
+            done
+        done
+    fi
+
+    if [ "${needs_sync}" -eq 1 ]; then
+        log INFO "Syncing FORWARD RPC reply-only guard rules"
+        if [ "${expected_count}" -eq 0 ]; then
+            # Always remove any active pref 32500 sport rules BEFORE removing
+            # their FORWARD reply-only guards so no unguarded window can exist.
+            for src in "${guard_sources[@]}"; do
+                remove_rpc_bypass_rules_for_source "${src}" "" || true
+            done
+            remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
+            current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
+            if [ "${current_count}" -ne 0 ]; then
+                LAST_ERROR="Failed to clear stale tunnelsats-rpc-reply-only FORWARD guard rules"
+                return 1
+            fi
+        else
+            # First ensure every expected guard exists so active pref 32500
+            # sport rules never experience an unguarded window while stale or
+            # duplicate guards are pruned.
+            for src in "${guard_sources[@]}"; do
+                for port in "${guard_ports[@]}"; do
+                    if ! ensure_rpc_reply_only_guard_for_source_port "${src}" "${port}"; then
+                        return 1
+                    fi
+                done
+            done
+
+            current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
+            if [ "${current_count}" -ne "${expected_count}" ]; then
+                local rule_line del_rule keep_rule escaped_src escaped_wg seen_expected_keys=","
+                escaped_wg="${WG_IFACE//./\\.}"
+                while IFS= read -r rule_line; do
+                    [ -n "${rule_line}" ] || continue
+                    keep_rule=0
+                    for src in "${guard_sources[@]}"; do
+                        escaped_src="${src//./\\.}"
+                        for port in "${guard_ports[@]}"; do
+                            if [[ "${rule_line}" =~ [[:space:]]-s[[:space:]]+${escaped_src}(/32)?([[:space:]]|$) ]] && \
+                               [[ "${rule_line}" =~ [[:space:]]![[:space:]]+-o[[:space:]]+${escaped_wg}([[:space:]]|$) ]] && \
+                               [[ "${rule_line}" =~ [[:space:]]-p[[:space:]]+tcp([[:space:]]|$) ]] && \
+                               [[ "${rule_line}" =~ [[:space:]]--sport[[:space:]]+${port}([[:space:]]|$) ]] && \
+                               [[ "${rule_line}" =~ --ctstate[[:space:]]+(NEW,INVALID|INVALID,NEW)([[:space:]]|$) ]] && \
+                               [[ "${rule_line}" =~ [[:space:]]-j[[:space:]]+DROP([[:space:]]|$) ]]; then
+                                if [[ "${seen_expected_keys}" != *",${src}|${port},"* ]]; then
+                                    seen_expected_keys+="${src}|${port},"
+                                    keep_rule=1
+                                fi
+                                break 2
+                            fi
+                        done
+                    done
+                    if [ "${keep_rule}" -eq 0 ]; then
+                        del_rule=$(printf '%s\n' "${rule_line}" | sed -e 's/^-A /-D /' -e 's/^-I /-D /')
+                        iptables -t filter ${del_rule} >/dev/null 2>&1 || true
+                    fi
+                done < <(iptables -S FORWARD 2>/dev/null | grep "tunnelsats-rpc-reply-only" || true)
+
+                # Never wipe-and-rebuild active guards: verify every expected
+                # guard remains installed and exact count matches, or fail closed.
+                for src in "${guard_sources[@]}"; do
+                    for port in "${guard_ports[@]}"; do
+                        if ! rpc_reply_only_guard_exists "${src}" "${port}"; then
+                            LAST_ERROR="Reply-only FORWARD guard missing for ${src} sport ${port} after pruning"
+                            return 1
+                        fi
+                    done
+                done
+                current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
+                if [ "${current_count}" -ne "${expected_count}" ]; then
+                    LAST_ERROR="Failed to prune stale tunnelsats-rpc-reply-only FORWARD guard rules (${current_count}/${expected_count})"
+                    return 1
+                fi
+            fi
+        fi
+        RPC_REPLY_GUARD_CHANGED="1"
+    fi
+
+    return 0
+}
+
+rpc_reply_only_forward_rules_are_synced() {
+    if [[ "${K3S_MODE}" == "true" ]]; then
+        return 0
+    fi
+
+    if ! normalize_rpc_bypass_ports; then
+        log WARN "rules_are_synced: ${LAST_ERROR}"
+        return 1
+    fi
+
+    local -a guard_sources=()
+    local -a guard_ports=()
+    local src port expected_count current_count
+
+    while IFS= read -r src; do
+        [ -n "${src}" ] && guard_sources+=("${src}")
+    done < <(rpc_reply_only_guard_sources)
+
+    if [ -n "${RPC_BYPASS_PORTS_NORMALIZED:-}" ]; then
+        IFS=',' read -r -a guard_ports <<< "${RPC_BYPASS_PORTS_NORMALIZED}"
+    fi
+
+    expected_count=$(( ${#guard_sources[@]} * ${#guard_ports[@]} ))
+    current_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-rpc-reply-only" || true)
+
+    if [ "${current_count}" -ne "${expected_count}" ]; then
+        log WARN "rules_are_synced: FORWARD RPC reply-only guard count FAIL (expected=${expected_count}, actual=${current_count})"
+        return 1
+    fi
+
+    for src in "${guard_sources[@]}"; do
+        for port in "${guard_ports[@]}"; do
+            if ! iptables -C FORWARD -s "${src}" ! -o "${WG_IFACE}" -p tcp --sport "${port}" \
+                -m conntrack --ctstate NEW,INVALID \
+                -m comment --comment "tunnelsats-rpc-reply-only" -j DROP 2>/dev/null; then
+                log WARN "rules_are_synced: FORWARD RPC reply-only guard for ${src} sport ${port} FAIL"
+                return 1
+            fi
+        done
+    done
+
+    return 0
+}
+
 k3s_policy_rule_has_protocol() {
     local rule_spec="${1#*:}"
     [[ "${rule_spec}" =~ (^|[[:space:]])proto(col)?[[:space:]]+${K3S_RULE_PROTOCOL}([[:space:]]|$) ]]
@@ -6560,6 +7103,10 @@ ensure_docker_source_policy_rules() {
         fi
     done
 
+    if ! normalize_rpc_bypass_ports; then
+        return 1
+    fi
+
     for entry in "${TARGET_IPV4_ENDPOINTS[@]}"; do
         IFS='|' read -r source subnet gateway is_tunnel priority <<< "${entry}"
         escaped_source="${source//./\\.}"
@@ -6574,6 +7121,13 @@ ensure_docker_source_policy_rules() {
                 LAST_ERROR="Failed to add local bypass for ${source} to ${subnet}"
                 return 1
             fi
+            changed=1
+        fi
+
+        if ! ensure_rpc_bypass_rules_for_source "${source}"; then
+            return 1
+        fi
+        if [ "${RPC_BYPASS_CHANGED}" = "1" ]; then
             changed=1
         fi
 
@@ -6605,6 +7159,11 @@ docker_source_policy_rules_are_synced() {
         return 1
     fi
 
+    if ! normalize_rpc_bypass_ports; then
+        log WARN "rules_are_synced: ${LAST_ERROR}"
+        return 1
+    fi
+
     for entry in "${TARGET_IPV4_ENDPOINTS[@]}"; do
         IFS='|' read -r source subnet gateway is_tunnel priority <<< "${entry}"
         escaped_source="${source//./\\.}"
@@ -6612,6 +7171,9 @@ docker_source_policy_rules_are_synced() {
         if ! ip rule show pref 32500 2>/dev/null | grep -qE \
             "from[[:space:]]+${escaped_source}(/32)?[[:space:]]+to[[:space:]]+${escaped_subnet}[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$)"; then
             log WARN "rules_are_synced: local bypass for ${source} to ${subnet} FAIL"
+            return 1
+        fi
+        if ! rpc_bypass_rules_are_synced_for_source "${source}"; then
             return 1
         fi
         if ! ip rule show pref 32764 2>/dev/null | grep -qE \
@@ -6661,6 +7223,7 @@ remove_stale_docker_source_policy_rules() {
             ip rule del from "${managed_source}" to "${managed_subnet}" table main pref 32500 >/dev/null 2>&1 || true
         fi
         if [ "${source_is_current}" = false ]; then
+            remove_rpc_bypass_rules_for_source "${managed_source}"
             ip rule del from "${managed_source}" table 51820 pref 32764 >/dev/null 2>&1 || true
             ip rule del from "${managed_source}" blackhole pref "${KILL_SWITCH_PREF}" >/dev/null 2>&1 || true
             if [ -z "${expected_static_ip}" ] || [ "${managed_source}" != "${expected_static_ip}" ]; then
@@ -7126,35 +7689,62 @@ ensure_policy_routing() {
 
     elif [[ "${SECURE_MODE}" == "true" ]]; then
         # Secure Mode: Direct IP policy routing
+        # 0. Install the fallback blackhole (pref 32765) first so even malformed
+        # RPC_BYPASS_PORTS configuration fails closed with zero leak window.
+        if ! ensure_fallback_blackhole_rule \
+            "${DOCKER_TARGET_IP}" \
+            "SecureMode: Failed to add fallback blackhole rule"; then
+            return 1
+        fi
+        if [ "${BLACKHOLE_CHANGED}" = "1" ]; then
+            changed=1
+        fi
+
+        if ! normalize_rpc_bypass_ports; then
+            return 1
+        fi
+
         # 1. Discover target's bridge network subnet dynamically
         local subnet
         subnet=$(get_target_subnet)
-        
+
         # 1b. Sweep stale source-IP rules for the other possible node IP to prevent route leakage
         local other_ip
-        if [ "${DOCKER_TARGET_IP}" = "10.21.21.9" ]; then
-            other_ip="10.21.21.96"
+        if [ "${DOCKER_TARGET_IP}" = "${UMBREL_LND_IP}" ]; then
+            other_ip="${UMBREL_CLN_IP}"
         else
-            other_ip="10.21.21.9"
+            other_ip="${UMBREL_LND_IP}"
         fi
         local other_subnet
         other_subnet=$(get_target_subnet "${other_ip}")
         ip rule del from "${other_ip}" to "${other_subnet}" table main pref 32500 >/dev/null 2>&1 || true
+        remove_rpc_bypass_rules_for_source "${other_ip}"
+        if [ "${RPC_BYPASS_CHANGED}" = "1" ]; then
+            changed=1
+        fi
         ip rule del from "${other_ip}" table 51820 pref 32764 >/dev/null 2>&1 || true
         ip rule del from "${other_ip}" blackhole pref 32765 >/dev/null 2>&1 || true
 
         # 2. Local-to-Local bypass rule (so LND can talk to local Bitcoind/Tor on 10.21.x.x)
-        if ! ip rule show | grep -qE "from[[:space:]]+${DOCKER_TARGET_IP//./\\.}[[:space:]]+to[[:space:]]+${subnet//./\\.}[[:space:]]+(lookup|table)[[:space:]]+main"; then
+        if ! ip rule show | grep -qE "from[[:space:]]+${DOCKER_TARGET_IP//./\\.}(/32)?[[:space:]]+to[[:space:]]+${subnet//./\\.}[[:space:]]+(lookup|table)[[:space:]]+main"; then
             ip rule del from "${DOCKER_TARGET_IP}" to "${subnet}" table main pref 32500 >/dev/null 2>&1 || true
             if ! ip rule add from "${DOCKER_TARGET_IP}" to "${subnet}" table main pref 32500 >/dev/null 2>&1; then
-                if ! ip rule show pref 32500 | grep -qE "from[[:space:]]+${DOCKER_TARGET_IP//./\\.}"; then
+                if ! ip rule show pref 32500 | grep -qE "from[[:space:]]+${DOCKER_TARGET_IP//./\\.}(/32)?[[:space:]]+to[[:space:]]+${subnet//./\\.}[[:space:]]+(lookup|table)[[:space:]]+main"; then
                     LAST_ERROR="SecureMode: Failed to add local bypass rule"
                     return 1
                 fi
             fi
             changed=1
         fi
-        
+
+        # 2b. REST/gRPC/WS source-port bypass rules (pref 32500)
+        if ! ensure_rpc_bypass_rules_for_source "${DOCKER_TARGET_IP}"; then
+            return 1
+        fi
+        if [ "${RPC_BYPASS_CHANGED}" = "1" ]; then
+            changed=1
+        fi
+
         # 3. Route external traffic through the VPN table 51820
         if ! ip rule show | grep -qE "^[0-9]+:[[:space:]]+from[[:space:]]+${DOCKER_TARGET_IP//./\\.}[[:space:]]+(lookup|table)[[:space:]]+51820[[:space:]]*$"; then
             ip rule del from "${DOCKER_TARGET_IP}" table 51820 pref 32764 >/dev/null 2>&1 || true
@@ -7164,16 +7754,6 @@ ensure_policy_routing() {
                     return 1
                 fi
             fi
-            changed=1
-        fi
-
-        # 3b. Fallback blackhole policy rule (pref 32765) to harden kill-switch against route table fallthrough
-        if ! ensure_fallback_blackhole_rule \
-            "${DOCKER_TARGET_IP}" \
-            "SecureMode: Failed to add fallback blackhole rule"; then
-            return 1
-        fi
-        if [ "${BLACKHOLE_CHANGED}" = "1" ]; then
             changed=1
         fi
     else
@@ -7187,9 +7767,9 @@ ensure_policy_routing() {
 
         # Priority 32500: Local-to-Local bypass.
         # Keep bridge internal traffic out of the VPN table 51820 to prevent "No route to host" errors.
-        if ! ip rule show | grep -qE "from ${DOCKER_NETWORK_SUBNET//./\\.}[[:space:]]+to[[:space:]]+${DOCKER_NETWORK_SUBNET//./\\.}[[:space:]]+lookup[[:space:]]+main"; then
+        if ! ip rule show | grep -qE "from[[:space:]]+${DOCKER_NETWORK_SUBNET//./\\.}[[:space:]]+to[[:space:]]+${DOCKER_NETWORK_SUBNET//./\\.}[[:space:]]+(lookup|table)[[:space:]]+main"; then
             if ! ip rule add from "${DOCKER_NETWORK_SUBNET}" to "${DOCKER_NETWORK_SUBNET}" table main pref 32500 >/dev/null 2>&1; then
-                if ! ip rule show pref 32500 | grep -q "from ${DOCKER_NETWORK_SUBNET}"; then
+                if ! ip rule show pref 32500 | grep -qE "from[[:space:]]+${DOCKER_NETWORK_SUBNET//./\\.}[[:space:]]+to[[:space:]]+${DOCKER_NETWORK_SUBNET//./\\.}[[:space:]]+(lookup|table)[[:space:]]+main"; then
                     LAST_ERROR="Failed to add local-to-local bypass rule for ${DOCKER_NETWORK_SUBNET}"
                     return 1
                 fi
@@ -7230,6 +7810,8 @@ ensure_policy_routing() {
             fi
             changed=1
         fi
+
+        check_docker_bridge_rp_filter || true
     fi
 
     if ! ip route replace default dev "${WG_IFACE}" metric 2 table 51820 >/dev/null 2>&1; then
@@ -8704,14 +9286,29 @@ ensure_nat_forward_rules() {
     fi
 
     if [[ "${K3S_MODE}" == "true" ]] || [[ "${SECURE_MODE}" == "true" ]]; then
-        # Scope FORWARD rules to the target IP
-        if ! iptables -C FORWARD -i "${WG_IFACE}" -d "${DOCKER_TARGET_IP}" \
-            -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null; then
+        # Scope FORWARD inbound rules to the target IP:
+        # 1. Established/related return traffic for outbound sessions
+        # 2. New inbound Lightning P2P connections only
+        forward_in_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-forward-in" || true)
+        if [ "${forward_in_count}" -ne 2 ] || \
+           ! iptables -C FORWARD -i "${WG_IFACE}" -d "${DOCKER_TARGET_IP}" \
+               -m conntrack --ctstate ESTABLISHED,RELATED \
+               -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null || \
+           ! iptables -C FORWARD -i "${WG_IFACE}" -d "${DOCKER_TARGET_IP}" \
+               -p tcp --dport "${LN_TARGET_PORT}" -m conntrack --ctstate NEW \
+               -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null; then
             log INFO "Syncing FORWARD inbound rules"
             remove_tagged_iptables_rules filter FORWARD "tunnelsats-forward-in"
             if ! iptables -I FORWARD 1 -i "${WG_IFACE}" -d "${DOCKER_TARGET_IP}" \
+                -m conntrack --ctstate ESTABLISHED,RELATED \
                 -m comment --comment "tunnelsats-forward-in" -j ACCEPT; then
-                LAST_ERROR="Failed to add FORWARD inbound rule"
+                LAST_ERROR="Failed to add FORWARD inbound established rule"
+                return 1
+            fi
+            if ! iptables -I FORWARD 2 -i "${WG_IFACE}" -d "${DOCKER_TARGET_IP}" \
+                -p tcp --dport "${LN_TARGET_PORT}" -m conntrack --ctstate NEW \
+                -m comment --comment "tunnelsats-forward-in" -j ACCEPT; then
+                LAST_ERROR="Failed to add FORWARD inbound P2P rule"
                 return 1
             fi
             changed=1
@@ -8721,7 +9318,7 @@ ensure_nat_forward_rules() {
             -m comment --comment "tunnelsats-forward-out" -j ACCEPT 2>/dev/null; then
             log INFO "Syncing FORWARD outbound rules"
             remove_tagged_iptables_rules filter FORWARD "tunnelsats-forward-out"
-            if ! iptables -I FORWARD 2 -s "${DOCKER_TARGET_IP}" -o "${WG_IFACE}" \
+            if ! iptables -I FORWARD 3 -s "${DOCKER_TARGET_IP}" -o "${WG_IFACE}" \
                 -m comment --comment "tunnelsats-forward-out" -j ACCEPT; then
                 LAST_ERROR="Failed to add FORWARD outbound rule"
                 return 1
@@ -8747,13 +9344,26 @@ ensure_nat_forward_rules() {
         fi
     else
         # Docker mode: bridge-interface FORWARD rules.
-        if ! iptables -C FORWARD -i "${WG_IFACE}" -o "${BRIDGE_NAME}" \
-            -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null; then
+        forward_in_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-forward-in" || true)
+        if [ "${forward_in_count}" -ne 2 ] || \
+           ! iptables -C FORWARD -i "${WG_IFACE}" -o "${BRIDGE_NAME}" \
+               -m conntrack --ctstate ESTABLISHED,RELATED \
+               -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null || \
+           ! iptables -C FORWARD -i "${WG_IFACE}" -o "${BRIDGE_NAME}" -d "${DOCKER_TARGET_IP}" \
+               -p tcp --dport "${LN_TARGET_PORT}" -m conntrack --ctstate NEW \
+               -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null; then
             log INFO "Syncing FORWARD inbound rules"
             remove_tagged_iptables_rules filter FORWARD "tunnelsats-forward-in"
             if ! iptables -I FORWARD 1 -i "${WG_IFACE}" -o "${BRIDGE_NAME}" \
+                -m conntrack --ctstate ESTABLISHED,RELATED \
                 -m comment --comment "tunnelsats-forward-in" -j ACCEPT; then
-                LAST_ERROR="Failed to add FORWARD inbound rule"
+                LAST_ERROR="Failed to add FORWARD inbound established rule"
+                return 1
+            fi
+            if ! iptables -I FORWARD 2 -i "${WG_IFACE}" -o "${BRIDGE_NAME}" -d "${DOCKER_TARGET_IP}" \
+                -p tcp --dport "${LN_TARGET_PORT}" -m conntrack --ctstate NEW \
+                -m comment --comment "tunnelsats-forward-in" -j ACCEPT; then
+                LAST_ERROR="Failed to add FORWARD inbound P2P rule"
                 return 1
             fi
             changed=1
@@ -8763,11 +9373,20 @@ ensure_nat_forward_rules() {
             -m comment --comment "tunnelsats-forward-out" -j ACCEPT 2>/dev/null; then
             log INFO "Syncing FORWARD outbound rules"
             remove_tagged_iptables_rules filter FORWARD "tunnelsats-forward-out"
-            if ! iptables -I FORWARD 2 -i "${BRIDGE_NAME}" -o "${WG_IFACE}" \
+            if ! iptables -I FORWARD 3 -i "${BRIDGE_NAME}" -o "${WG_IFACE}" \
                 -m comment --comment "tunnelsats-forward-out" -j ACCEPT; then
                 LAST_ERROR="Failed to add FORWARD outbound rule"
                 return 1
             fi
+            changed=1
+        fi
+    fi
+
+    if [[ "${K3S_MODE}" != "true" ]]; then
+        if ! ensure_rpc_reply_only_forward_rules; then
+            return 1
+        fi
+        if [ "${RPC_REPLY_GUARD_CHANGED:-0}" = "1" ]; then
             changed=1
         fi
     fi
@@ -9131,12 +9750,20 @@ ipv4_rules_are_synced() {
 
     if [[ "${K3S_MODE}" == "true" ]] || [[ "${SECURE_MODE}" == "true" ]]; then
         if [[ "${SECURE_MODE}" == "true" ]]; then
+            if ! normalize_rpc_bypass_ports; then
+                log WARN "rules_are_synced: ${LAST_ERROR}"
+                return 1
+            fi
+
             # Discover target's bridge network subnet dynamically
             local subnet
             subnet=$(get_target_subnet)
 
-            if ! ip rule show | grep -qE "from[[:space:]]+${DOCKER_TARGET_IP//./\\.}[[:space:]]+to[[:space:]]+${subnet//./\\.}[[:space:]]+(lookup|table)[[:space:]]+main"; then
+            if ! ip rule show | grep -qE "from[[:space:]]+${DOCKER_TARGET_IP//./\\.}(/32)?[[:space:]]+to[[:space:]]+${subnet//./\\.}[[:space:]]+(lookup|table)[[:space:]]+main"; then
                 log WARN "rules_are_synced: SecureMode local bypass rule FAIL"
+                return 1
+            fi
+            if ! rpc_bypass_rules_are_synced_for_source "${DOCKER_TARGET_IP}"; then
                 return 1
             fi
             if ! ip rule show | grep -qE "from[[:space:]]+${DOCKER_TARGET_IP//./\\.}[[:space:]]+(lookup|table)[[:space:]]+51820"; then
@@ -9261,9 +9888,16 @@ ipv4_rules_are_synced() {
             return 1
         fi
 
-        # 3. FORWARD Inbound check (scoped to target IP)
-        if ! iptables -C FORWARD -i "${WG_IFACE}" -d "${DOCKER_TARGET_IP}" \
-            -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null; then
+        # 3. FORWARD Inbound check (scoped to target IP: established/related + new P2P only)
+        local forward_in_count
+        forward_in_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-forward-in" || true)
+        if [ "${forward_in_count}" -ne 2 ] || \
+           ! iptables -C FORWARD -i "${WG_IFACE}" -d "${DOCKER_TARGET_IP}" \
+               -m conntrack --ctstate ESTABLISHED,RELATED \
+               -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null || \
+           ! iptables -C FORWARD -i "${WG_IFACE}" -d "${DOCKER_TARGET_IP}" \
+               -p tcp --dport "${LN_TARGET_PORT}" -m conntrack --ctstate NEW \
+               -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null; then
             log WARN "rules_are_synced: FORWARD in FAIL"
             return 1
         fi
@@ -9273,6 +9907,12 @@ ipv4_rules_are_synced() {
             -m comment --comment "tunnelsats-forward-out" -j ACCEPT 2>/dev/null; then
             log WARN "rules_are_synced: FORWARD out FAIL"
             return 1
+        fi
+
+        if [[ "${SECURE_MODE}" == "true" ]]; then
+            if ! rpc_reply_only_forward_rules_are_synced; then
+                return 1
+            fi
         fi
 
         # 5. MASQUERADE check
@@ -9309,7 +9949,7 @@ ipv4_rules_are_synced() {
     fi
 
     # 1b. IP Rule check (Bypass bridge)
-    if ! ip rule show pref 32500 | grep -q "lookup main"; then
+    if ! ip rule show pref 32500 | grep -qE "from[[:space:]]+${DOCKER_NETWORK_SUBNET//./\\.}[[:space:]]+to[[:space:]]+${DOCKER_NETWORK_SUBNET//./\\.}[[:space:]]+(lookup|table)[[:space:]]+main"; then
         log WARN "rules_are_synced: IP Bypass rule FAIL"
         return 1
     fi
@@ -9336,9 +9976,16 @@ ipv4_rules_are_synced() {
         return 1
     fi
 
-    # 3. FORWARD Inbound check
-    if ! iptables -C FORWARD -i "${WG_IFACE}" -o "${BRIDGE_NAME}" \
-        -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null; then
+    # 3. FORWARD Inbound check (established/related on bridge + new P2P to target IP only)
+    local forward_in_count
+    forward_in_count=$(iptables -S FORWARD 2>/dev/null | grep -c "tunnelsats-forward-in" || true)
+    if [ "${forward_in_count}" -ne 2 ] || \
+       ! iptables -C FORWARD -i "${WG_IFACE}" -o "${BRIDGE_NAME}" \
+           -m conntrack --ctstate ESTABLISHED,RELATED \
+           -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null || \
+       ! iptables -C FORWARD -i "${WG_IFACE}" -o "${BRIDGE_NAME}" -d "${DOCKER_TARGET_IP}" \
+           -p tcp --dport "${LN_TARGET_PORT}" -m conntrack --ctstate NEW \
+           -m comment --comment "tunnelsats-forward-in" -j ACCEPT 2>/dev/null; then
         log WARN "rules_are_synced: FORWARD in FAIL"
         return 1
     fi
@@ -9347,6 +9994,10 @@ ipv4_rules_are_synced() {
     if ! iptables -C FORWARD -i "${BRIDGE_NAME}" -o "${WG_IFACE}" \
         -m comment --comment "tunnelsats-forward-out" -j ACCEPT 2>/dev/null; then
         log WARN "rules_are_synced: FORWARD out FAIL"
+        return 1
+    fi
+
+    if ! rpc_reply_only_forward_rules_are_synced; then
         return 1
     fi
 
@@ -9530,8 +10181,11 @@ cleanup_dataplane() {
             ip rule del from "${cleanup_ip}" to "${cleanup_subnet}" table main pref 32500 >/dev/null 2>&1 || true
             ip rule del from "${cleanup_ip}" table 51820 pref 32764 >/dev/null 2>&1 || true
             if [ "${keep_tunnel}" = false ]; then
+                remove_rpc_bypass_rules_for_source "${cleanup_ip}"
                 ip rule del from "${cleanup_ip}" blackhole pref "${KILL_SWITCH_PREF}" >/dev/null 2>&1 || true
                 ip rule del from "${cleanup_ip}" blackhole pref 32765 >/dev/null 2>&1 || true
+            else
+                prune_unguarded_rpc_bypass_rules_for_source "${cleanup_ip}"
             fi
         done
 
@@ -9547,12 +10201,15 @@ cleanup_dataplane() {
             ip rule del from "${managed_source}" to "${managed_subnet}" table main pref 32500 >/dev/null 2>&1 || true
             ip rule del from "${managed_source}" table 51820 pref 32764 >/dev/null 2>&1 || true
             if [ "${keep_tunnel}" = false ]; then
+                remove_rpc_bypass_rules_for_source "${managed_source}"
                 if ! remove_source_blackhole_rule "${managed_source}" "${KILL_SWITCH_PREF}" || \
                    ! remove_source_blackhole_rule "${managed_source}" "32765" || \
                    ip rule show pref 32500 2>/dev/null | grep -Fq -- "from ${managed_source}" || \
                    ip rule show pref 32764 2>/dev/null | grep -Fq -- "from ${managed_source}"; then
                     remaining_docker_endpoints+=("${managed_endpoint}")
                 fi
+            else
+                prune_unguarded_rpc_bypass_rules_for_source "${managed_source}"
             fi
         done
         if [ "${keep_tunnel}" = false ] && [ "${DOCKER_POLICY_STATE_LOADED}" = "true" ]; then
@@ -9582,6 +10239,9 @@ cleanup_dataplane() {
     fi
 
     if [ "${keep_tunnel}" = false ]; then
+        # Reverse teardown order: remove tunnelsats-rpc-reply-only FORWARD
+        # guards ONLY AFTER all pref 32500 sport bypass rules are deleted.
+        remove_tagged_iptables_rules filter FORWARD "tunnelsats-rpc-reply-only"
         cleanup_ipv6_containment
         if [ "${defer_wg_down}" = false ]; then
             ip route flush table 51820 >/dev/null 2>&1 || true
@@ -9746,6 +10406,7 @@ reconcile_steady_state_is_synced() {
     local saved_last_error="${LAST_ERROR:-}"
     local saved_ipv4_rules_synced="${IPV4_RULES_SYNCED:-false}"
     local saved_ipv6_rules_synced="${IPV6_RULES_SYNCED:-false}"
+    local saved_rpc_bypass_ports_normalized="${RPC_BYPASS_PORTS_NORMALIZED:-}"
 
     local ok=true
     local current_sig=""
@@ -9862,6 +10523,7 @@ reconcile_steady_state_is_synced() {
     LAST_ERROR="${saved_last_error}"
     IPV4_RULES_SYNCED="${saved_ipv4_rules_synced}"
     IPV6_RULES_SYNCED="${saved_ipv6_rules_synced}"
+    RPC_BYPASS_PORTS_NORMALIZED="${saved_rpc_bypass_ports_normalized}"
     return 1
 }
 
@@ -10319,6 +10981,7 @@ RECONCILE_PERSISTED_GLOBALS=(
     MANAGED_K3S_POD_SELECTOR
     MANAGED_K3S_TARGET_IPV6_ADDRESSES
     K3S_BYPASS_CIDRS_NORMALIZED
+    RPC_BYPASS_PORTS_NORMALIZED
     K3S_QUARANTINE_CIDR
     K3S_IPV6_QUARANTINE_CIDR
     K3S_LEGACY_RULE_PROTOCOL
@@ -11234,7 +11897,7 @@ _verify_dataplane_decommissioned_inner() {
     if iptables -t nat -S PREROUTING 2>/dev/null | grep -Eq -- "tunnelsats-(dnat|k3s-dns)" || \
        iptables -t nat -S POSTROUTING 2>/dev/null | grep -Fq -- "tunnelsats-masq" || \
        iptables -S INPUT 2>/dev/null | grep -Eq -- "tunnelsats-k3s-dns-(in|guard)" || \
-       iptables -S FORWARD 2>/dev/null | grep -Eq -- "tunnelsats-(forward-in|forward-out|k3s-egress-guard|k3s-dns-guard)" || \
+       iptables -S FORWARD 2>/dev/null | grep -Eq -- "tunnelsats-(forward-in|forward-out|k3s-egress-guard|k3s-dns-guard|rpc-reply-only)" || \
        iptables -t mangle -S PREROUTING 2>/dev/null | grep -Eq -- "tunnelsats-(conn-restore|k3s-non-target)" || \
        iptables -t mangle -S FORWARD 2>/dev/null | grep -Eq -- "tunnelsats-(wg-mark|conn-save)"; then
         LAST_ERROR="Failed to remove tagged IPv4 dataplane iptables rules"
@@ -11416,6 +12079,7 @@ decommission_dataplane() {
     TARGET_IPV6_MACS=()
     TARGET_HAS_IPV6_DEFAULT_ROUTE="false"
     FORWARDING_PORT=""
+    RPC_BYPASS_PORTS_NORMALIZED=""
     MANAGED_K3S_TARGET_IP=""
     MANAGED_K3S_TARGET_IPV6_ADDRESSES=()
     MANAGED_K3S_TARGET_IMPL=""

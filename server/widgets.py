@@ -144,15 +144,15 @@ def classify_widget_shield(status_dict: Dict[str, Any]) -> Tuple[str, str, str, 
     ):
         return ("blocked", shield_title, "🟠 Blocked", node_short)
 
-    if only_verification_pending and vpn_active:
+    if only_verification_pending and vpn_active and not decommissioned:
         return ("syncing", shield_title, "🟡 Syncing", node_short)
 
-    if (vpn_active or active_routing) and (
+    if not decommissioned and (vpn_active or active_routing) and (
         bool(conflicts) or (verification_required and announcement_verified is False)
     ):
         return ("conflict", shield_title, "🟠 Conflict", node_short)
 
-    if vpn_active and status_dict.get("target_switch_pending"):
+    if vpn_active and not decommissioned and status_dict.get("target_switch_pending"):
         return ("syncing", shield_title, "🟡 Syncing", node_short)
 
     if (

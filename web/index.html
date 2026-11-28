@@ -989,6 +989,13 @@
                                             d="M9 5l7 7-7 7"></path>
                                     </svg> Troubleshooting: I uninstalled via the App Store first, and now my node is
                                     offline!</a></li>
+                            <li><a href="#faq-9"
+                                    class="text-gray-300 hover:text-white transition-colors flex items-center gap-2"
+                                    data-scroll-to="faq-9"><svg class="w-4 h-4 text-gray-500" fill="none"
+                                        stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M9 5l7 7-7 7"></path>
+                                    </svg> 7. Remote wallets (Zeus, Tailscale, LAN) and customizing RPC bypass ports</a></li>
                         </ul>
                     </div>
 
@@ -1315,6 +1322,35 @@
                             </div>
                         </div>
 
+                        <!-- Q9: Remote wallets & RPC bypass ports (.env override) -->
+                        <div id="faq-9" class="bg-gray-800/60 border border-gray-700 rounded-lg p-5 scroll-mt-6">
+                            <h3 class="text-white font-bold mb-2 text-base">7. Remote wallets (Zeus, Tailscale, LAN) and customizing RPC bypass ports</h3>
+                            <div class="text-sm text-gray-300 space-y-3 leading-relaxed">
+                                <p>TunnelSats automatically exempts Lightning RPC, REST, and WebSocket reply ports via native <code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">ip rule</code> (<code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">pref 32500</code>). This lets wallets like <strong class="text-white">Zeus</strong> connect over your local LAN (<code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">192.168.x.x</code>), <strong class="text-white">Tailscale</strong>, ZeroTier, or reverse proxies while all Lightning P2P traffic stays strictly inside WireGuard (<code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">table 51820</code>).</p>
+
+                                <h4 class="text-white font-semibold mt-4 mb-2">Default bypassed ports</h4>
+                                <ul class="list-disc pl-5 space-y-1 marker:text-tsgreen">
+                                    <li><strong>LND:</strong> <code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">8080</code> (REST), <code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">10009</code> (gRPC)</li>
+                                    <li><strong>Core Lightning (CLN):</strong> <code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">2106</code> (WebSocket), <code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">2107</code> (REST), <code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">2110</code> (gRPC)</li>
+                                </ul>
+
+                                <h4 class="text-white font-semibold mt-4 mb-2">Customize via <code class="text-tsgreen font-mono text-xs">.env</code> (survives Umbrel app updates)</h4>
+                                <p>Create or edit the <code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">.env</code> file for your TunnelSats edition and then restart the TunnelSats app:</p>
+                                <ul class="list-disc pl-5 space-y-1 marker:text-tsgreen">
+                                    <li><strong>Official Store:</strong> <code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">~/umbrel/app-data/tunnelsats/.env</code></li>
+                                    <li><strong>Community Store:</strong> <code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono text-xs">~/umbrel/app-data/tunnelsats-community/.env</code></li>
+                                </ul>
+                                <code class="block whitespace-pre bg-gray-950 border border-gray-800 p-2 rounded text-tsgreen font-mono text-xs overflow-x-auto">RPC_BYPASS_PORTS=8080,10009,8443   # custom list
+RPC_BYPASS_PORTS=none              # disable bypass</code>
+
+                                <div class="bg-yellow-950/30 border border-tsyellow/40 rounded-lg p-3 text-xs text-tsyellow">
+                                    <strong>Security guardrail:</strong> P2P, DNS, and host ephemeral ports (<code class="text-tsgreen font-mono">9735</code>, <code class="text-tsgreen font-mono">9736</code>, <code class="text-tsgreen font-mono">53</code>, the detected Lightning P2P port, the WireGuard forwarding port, and host <code class="text-tsgreen font-mono">ip_local_port_range</code>, default <code class="text-tsgreen font-mono">32768-60999</code>) are hard-blocked and fail closed. Outbound <code class="text-tsgreen font-mono">NEW</code>/<code class="text-tsgreen font-mono">INVALID</code> connections from bypassed source ports are also dropped outside WireGuard so only established wallet replies leave via <code class="text-tsgreen font-mono">table main</code>.
+                                </div>
+
+                                <p class="text-xs text-gray-400"><strong class="text-gray-200">Community Automatic Mode (<code class="text-tsgreen font-mono">SECURE_MODE=false</code>) tip:</strong> If non-local RPC replies still time out on a host with strict reverse-path filtering (<code class="text-tsgreen font-mono">rp_filter=1</code>), set <code class="bg-gray-900 border border-gray-800 px-1 py-0.5 rounded text-tsgreen font-mono">net.ipv4.conf.all.rp_filter=2</code>.</p>
+                            </div>
+                        </div>
+
                     </div>
                 </div>
 
@@ -1379,7 +1415,7 @@
                 <div class="flex flex-col">
                     <h1 class="text-xl font-bold text-white tracking-wider">Tunnel<span
                             class="text-tsyellow">Sats</span></h1>
-                    <span id="app-version" class="text-[10px] font-mono text-tsgreen/80 mt-0.5 tracking-tighter">v3.6.3</span>
+                    <span id="app-version" class="text-[10px] font-mono text-tsgreen/80 mt-0.5 tracking-tighter">v3.6.4</span>
                 </div>
             </div>
 
