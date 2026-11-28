@@ -51,3 +51,7 @@
 ## [3.6.3]
 
 - Add non-conflicting TunnelSats (Community) app package (tunnelsats-community, port 9741) for uninterrupted Community App Store push updates alongside the Official Umbrel App Store, add an in-app recovery banner if a Community install accidentally cross-grades to Official Secure Mode, and keep Official Store promotion pinned to id: tunnelsats (port 9739).
+
+## [3.6.4]
+
+- Exempt Lightning REST/gRPC/WebSocket source ports (LND 8080/10009, CLN 2106/2107/2110) via native ip rule with .env RPC_BYPASS_PORTS override so Zeus and remote wallets work over local LAN and Tailscale, harden inbound WireGuard FORWARD rules, and clear target_switch_pending when decommissioned.

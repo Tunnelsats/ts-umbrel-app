@@ -4506,6 +4506,122 @@ class TestUmbrelAppIdAndCrossGradeDetection:
             )
 
 
+class TestDecommissionStatusAndRpcBypassPorts:
+    def test_decommissioned_status_clears_target_switch_pending_and_conflict(self, client):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            meta_path = os.path.join(tmp_dir, "tunnelsats-meta.json")
+            with open(meta_path, "w", encoding="utf-8") as fp:
+                json.dump(
+                    {
+                        "serverDomain": "de1.tunnelsats.com",
+                        "vpnPort": 39486,
+                        "nodeType": "lnd",
+                    },
+                    fp,
+                )
+            # Realistic restored lnd.conf (e.g., nat=true or externalhosts removed)
+            lnd_conf = os.path.join(tmp_dir, "lnd.conf")
+            with open(lnd_conf, "w", encoding="utf-8") as fp:
+                fp.write("[Application Options]\nnat=true\n")
+
+            dataplane_decomm = {
+                "dataplane_mode": "docker-full-parity",
+                "target_container": "",
+                "target_ip": "",
+                "target_impl": "",
+                "docker_network": {"name": "docker-tunnelsats", "subnet": "10.9.9.0/25", "bridge": ""},
+                "forwarding_port": "",
+                "k3s_bypass_cidrs": [],
+                "rpc_bypass_ports": [],
+                "rules_synced": False,
+                "ipv4_rules_synced": False,
+                "ipv6_rules_synced": False,
+                "dns_protected": False,
+                "decommissioned": True,
+                "kill_switch_armed": False,
+                "last_reconcile_at": "",
+                "last_error": None,
+            }
+            containers = [
+                {
+                    "Id": "lnd1",
+                    "Names": ["/lightning_lnd_1"],
+                    "NetworkSettings": {"Networks": {"main": {"IPAddress": "10.21.21.9"}}},
+                }
+            ]
+
+            with patch("app.DATA_DIR", tmp_dir), \
+                    patch("app.LND_CONFIG_PATH", lnd_conf), \
+                    patch("app.K3S_MODE", False), \
+                    patch("app.SECURE_MODE", False), \
+                    patch("app._get_wireguard_state", return_value=("Disconnected", "")), \
+                    patch("app.list_containers", return_value=containers), \
+                    patch("app.read_dataplane_state", return_value=dataplane_decomm), \
+                    patch("app.subprocess.run", return_value=MagicMock(returncode=1, stdout="")):
+                data = json.loads(client.get("/api/local/status").data)
+
+            assert data["decommissioned"] is True
+            assert data["target_switch_pending"] is False
+            assert data["last_error"] is None
+            assert data["last_error_code"] is None
+            assert data["rpc_bypass_ports"] == []
+
+    def test_status_exposes_rpc_bypass_ports_from_state_file_and_defaults_empty(self, client):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            state_path = os.path.join(tmp_dir, "dataplane_state.json")
+            with open(state_path, "w", encoding="utf-8") as fp:
+                json.dump(
+                    {
+                        "dataplane_mode": "docker-full-parity",
+                        "target_impl": "lnd",
+                        "rules_synced": True,
+                        "decommissioned": False,
+                        "rpc_bypass_ports": [8080, 10009],
+                        "last_reconcile_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                        "last_error": None,
+                    },
+                    fp,
+                )
+
+            with patch("app.DATA_DIR", tmp_dir), \
+                    patch("app.STATE_FILE", state_path), \
+                    patch("app.K3S_MODE", False), \
+                    patch("app.SECURE_MODE", False), \
+                    patch("app._get_wireguard_state", return_value=("Connected", "pub1")), \
+                    patch("app.lnd_exists", return_value=False), \
+                    patch("app.cln_exists", return_value=False), \
+                    patch("app.list_containers", return_value=[]), \
+                    patch("app.subprocess.run", return_value=MagicMock(returncode=1, stdout="")):
+                data = json.loads(client.get("/api/local/status").data)
+
+            assert data["rpc_bypass_ports"] == [8080, 10009]
+
+            # Omitting rpc_bypass_ports from daemon state safely defaults to []
+            with patch("app.DATA_DIR", tmp_dir), \
+                    patch("app.K3S_MODE", False), \
+                    patch("app.SECURE_MODE", False), \
+                    patch("app._get_wireguard_state", return_value=("Disconnected", "")), \
+                    patch("app.lnd_exists", return_value=False), \
+                    patch("app.cln_exists", return_value=False), \
+                    patch("app.list_containers", return_value=[]), \
+                    patch("app.read_dataplane_state", return_value={
+                        "dataplane_mode": "docker-full-parity",
+                        "target_container": "",
+                        "target_ip": "",
+                        "target_impl": "",
+                        "docker_network": {"name": "docker-tunnelsats", "subnet": "10.9.9.0/25", "bridge": ""},
+                        "forwarding_port": "",
+                        "rules_synced": False,
+                        "last_reconcile_at": "",
+                        "last_error": None,
+                    }), \
+                    patch("app.subprocess.run", return_value=MagicMock(returncode=1, stdout="")):
+                data_default = json.loads(client.get("/api/local/status").data)
+
+            assert data_default["rpc_bypass_ports"] == []
+
+
+
 
 
 

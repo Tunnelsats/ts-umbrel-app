@@ -64,7 +64,7 @@ app.config["MAX_CONTENT_LENGTH"] = DEFAULT_MAX_REQUEST_BYTES
 # Umbrel uses a reverse proxy. Parse X-Forwarded-* headers before IP restrictions.
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
-APP_VERSION = "v3.6.3"
+APP_VERSION = "v3.6.4"
 APP_MANIFEST_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "umbrel-app.yml"))
 
 class SecurityHeadersMiddleware:
@@ -3356,6 +3356,7 @@ def read_dataplane_state():
         "target_impl": "",
         "forwarding_port": "",
         "k3s_bypass_cidrs": [],
+        "rpc_bypass_ports": [],
         "rules_synced": False,
         "ipv4_rules_synced": False,
         "ipv6_rules_synced": False,
@@ -5531,6 +5532,7 @@ def _build_local_status_dict() -> Dict[str, Any]:
 
     requested_node_type = str(meta_data.get("nodeType", "")).strip().lower()
     dataplane_target = str(dataplane.get("target_impl", "")).strip().lower()
+    is_decommissioned = bool(dataplane.get("decommissioned", False))
     requested_target_detected = (
         (requested_node_type == "cln" and cln_detected)
         or (requested_node_type == "lnd" and lnd_detected)
@@ -5566,7 +5568,8 @@ def _build_local_status_dict() -> Dict[str, Any]:
 
     requested_target_impl = requested_node_type if requested_node_type in ("lnd", "cln") else None
     target_switch_pending = bool(
-        requested_target_impl
+        not is_decommissioned
+        and requested_target_impl
         and requested_target_impl != dataplane_target
     )
 
@@ -5681,20 +5684,20 @@ def _build_local_status_dict() -> Dict[str, Any]:
         effective_rules_synced = False
         effective_error = TARGET_SWITCH_PENDING_ERROR
         last_error_code = STATUS_ERROR_TARGET_SWITCH_PENDING
-    elif announcement_conflicts:
+    elif not is_decommissioned and announcement_conflicts:
         effective_rules_synced = False
         effective_error = ANNOUNCEMENT_CONFLICT_ERROR
         last_error_code = STATUS_ERROR_ANNOUNCEMENT_CONFLICT
-    elif verification_required and not announcement_verified:
+    elif not is_decommissioned and verification_required and not announcement_verified:
         effective_rules_synced = False
         effective_error = ANNOUNCEMENT_VERIFICATION_ERROR
         last_error_code = STATUS_ERROR_ANNOUNCEMENT_UNVERIFIED
-    elif (K3S_MODE or dataplane.get("dataplane_mode") == "k3s") and effective_rules_synced and not dns_protected:
+    elif not is_decommissioned and (K3S_MODE or dataplane.get("dataplane_mode") == "k3s") and effective_rules_synced and not dns_protected:
         effective_rules_synced = False
         if not effective_error:
             effective_error = "k3s: External DNS protection is not active"
             last_error_code = STATUS_ERROR_K3S_DNS_UNPROTECTED
-    if not dataplane.get("decommissioned") and (effective_rules_synced or vpn_active):
+    if not is_decommissioned and (effective_rules_synced or vpn_active):
         if kill_switch_active:
             was_rules_synced = effective_rules_synced
             effective_rules_synced = False
@@ -5827,11 +5830,12 @@ def _build_local_status_dict() -> Dict[str, Any]:
         "docker_network": dataplane["docker_network"],
         "forwarding_port": dataplane["forwarding_port"],
         "k3s_bypass_cidrs": dataplane.get("k3s_bypass_cidrs", []),
+        "rpc_bypass_ports": list(dataplane.get("rpc_bypass_ports")) if isinstance(dataplane.get("rpc_bypass_ports"), list) else [],
         "rules_synced": effective_rules_synced,
         "ipv4_rules_synced": effective_ipv4_rules_synced,
         "ipv6_rules_synced": dataplane.get("ipv6_rules_synced", False),
         "dns_protected": dns_protected,
-        "decommissioned": dataplane.get("decommissioned", False),
+        "decommissioned": is_decommissioned,
         "kill_switch_armed": bool(dataplane.get("kill_switch_armed", False)),
         "kill_switch_active": bool(kill_switch_active),
         "ipv6_policy": dataplane.get("ipv6_policy", "deny"),

@@ -62,6 +62,7 @@ def test_canonical_community_source_manifest_and_gitkeep_parity():
     assert str(proxy_env["APP_PORT"]) == "9740"
     assert environment_map(compose["services"]["tunnelsats-web"])["UMBREL_APP_ID"] == "tunnelsats-community"
     assert environment_map(compose["services"]["tunnelsats-daemon"])["UMBREL_APP_ID"] == "tunnelsats-community"
+    assert environment_map(compose["services"]["tunnelsats-daemon"])["RPC_BYPASS_PORTS"] == "${RPC_BYPASS_PORTS:-}"
     daemon_volumes = [str(v) for v in compose["services"]["tunnelsats-daemon"]["volumes"]]
     data_idx = daemon_volumes.index("${APP_DATA_DIR}/../tunnelsats-data:/data")
     assert daemon_volumes[data_idx + 1] == "${APP_DATA_DIR}/runtime:/run/tunnelsats"
@@ -158,6 +159,7 @@ def test_promotion_generates_linter_compatible_split_manifest(tmp_path):
     daemon_environment = environment_map(services["tunnelsats-daemon"])
     assert "UMBREL_APP_ID" not in daemon_environment
     assert daemon_environment["SECURE_MODE"] == "true"
+    assert daemon_environment["RPC_BYPASS_PORTS"] == "${RPC_BYPASS_PORTS:-}"
     daemon_volumes = [str(volume) for volume in services["tunnelsats-daemon"]["volumes"]]
     assert daemon_volumes == [
         "${APP_DATA_DIR}/data:/data",

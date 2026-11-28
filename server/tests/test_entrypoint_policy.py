@@ -2930,6 +2930,12 @@ ip() {
     return 1
 }
 iptables() {
+    if [[ "$*" == "-S FORWARD" ]]; then
+        printf '%s\n' \
+            "-A FORWARD -i tunnelsatsv2 -d 10.42.1.7 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
+            "-A FORWARD -i tunnelsatsv2 -d 10.42.1.7 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
+        return 0
+    fi
     return 0
 }
 
@@ -7323,8 +7329,16 @@ ip() {
         printf '32762:\tfrom 10.21.21.96 blackhole\n'
         return 0
     fi
+    if [[ "$*" == "rule show pref 32500" ]]; then
+        printf '32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main\n'
+        printf '32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main\n'
+        printf '32500:\tfrom 10.21.21.9 ipproto tcp sport 10009 lookup main\n'
+        return 0
+    fi
     if [[ "$*" == "rule show" ]]; then
         printf '32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main\n'
+        printf '32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main\n'
+        printf '32500:\tfrom 10.21.21.9 ipproto tcp sport 10009 lookup main\n'
         printf '32764:\tfrom 10.21.21.9 lookup 51820\n'
         return 0
     fi
@@ -7338,6 +7352,12 @@ iptables() {
         fi
         MANGLE_MUTATIONS=$((MANGLE_MUTATIONS + 1))
         return 99
+    fi
+    if [[ "$*" == "-S FORWARD" ]]; then
+        printf '%s\n' \
+            "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
+            "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
+        return 0
     fi
     if [[ "$*" == "-t nat -S PREROUTING" ]]; then
         printf '%s\n' \
@@ -7386,6 +7406,12 @@ iptables() {
     if [[ "$1 $2" == "-t mangle" ]]; then
         MANGLE_MUTATIONS=$((MANGLE_MUTATIONS + 1))
         return 99
+    fi
+    if [[ "$*" == "-S FORWARD" ]]; then
+        printf '%s\n' \
+            "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
+            "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
+        return 0
     fi
     if [[ "$*" == "-t nat -S PREROUTING" ]]; then
         printf '%s\n' \
@@ -7508,14 +7534,30 @@ KS_RULES=$'32762:\tfrom 10.21.21.96 blackhole'
 
 fail_closed_policy_prerequisites_are_synced() { return 0; }
 get_target_subnet() { printf '10.21.21.0/24\n'; }
-iptables() { return 0; }
+iptables() {
+    if [[ "$*" == "-S FORWARD" ]]; then
+        printf '%s\n' \
+            "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
+            "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
+        return 0
+    fi
+    return 0
+}
 ip() {
     if [[ "$*" == "rule show pref 32762" ]]; then
         printf '%s\n' "${KS_RULES}"
         return 0
     fi
+    if [[ "$*" == "rule show pref 32500" ]]; then
+        printf '32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main\n'
+        printf '32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main\n'
+        printf '32500:\tfrom 10.21.21.9 ipproto tcp sport 10009 lookup main\n'
+        return 0
+    fi
     if [[ "$*" == "rule show" ]]; then
         printf '32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main\n'
+        printf '32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main\n'
+        printf '32500:\tfrom 10.21.21.9 ipproto tcp sport 10009 lookup main\n'
         printf '32764:\tfrom 10.21.21.9 lookup 51820\n'
         return 0
     fi
@@ -8453,6 +8495,920 @@ fi
 '''
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_rpc_bypass_ports_normalization_defaults_and_denylist():
+    result = run_bash(
+        r'''
+source "$1"
+
+# 1. Defaults based on TARGET_IMPL and UMBREL_* fallback
+RPC_BYPASS_PORTS=""
+TARGET_IMPL="lnd"
+DOCKER_TARGET_IP="10.9.9.9"
+LN_TARGET_PORT="9735"
+FORWARDING_PORT="19735"
+normalize_rpc_bypass_ports
+[[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "8080,10009" ]]
+
+TARGET_IMPL="cln"
+LN_TARGET_PORT="9736"
+normalize_rpc_bypass_ports
+[[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "2106,2107,2110" ]]
+
+# Unknown TARGET_IMPL falls back to UMBREL_LND_IP / UMBREL_CLN_IP or empty
+TARGET_IMPL=""
+LN_TARGET_PORT="9735"
+DOCKER_TARGET_IP="${UMBREL_LND_IP}"
+normalize_rpc_bypass_ports
+[[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "8080,10009" ]]
+
+DOCKER_TARGET_IP="${UMBREL_CLN_IP}"
+normalize_rpc_bypass_ports
+[[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "2106,2107,2110" ]]
+
+DOCKER_TARGET_IP="10.9.9.9"
+normalize_rpc_bypass_ports
+[[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "" ]]
+
+# 2. Explicit disable via none / off (case-insensitive, trimmed)
+TARGET_IMPL="lnd"
+for disabled_val in "none" "NONE" " off " "Off"; do
+    RPC_BYPASS_PORTS="${disabled_val}"
+    normalize_rpc_bypass_ports
+    [[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "" ]]
+done
+
+# 3. Custom ports: comma/whitespace split, deduplicate, sort numerically ascending
+RPC_BYPASS_PORTS="10009, 8080  9999,8080"
+normalize_rpc_bypass_ports
+[[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "8080,9999,10009" ]]
+
+# 4. Invalid syntax tokens rejected fail-closed
+for bad_val in "8080-8085" "+8080" "-8080" "8080;id" "abc" "8080,none" "0" "65536" ","; do
+    RPC_BYPASS_PORTS="${bad_val}"
+    RPC_BYPASS_PORTS_NORMALIZED="8080"
+    LAST_ERROR=""
+    if normalize_rpc_bypass_ports; then
+        echo "Expected rejection for: ${bad_val}" >&2
+        exit 1
+    fi
+    [[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "" ]]
+    [[ "${LAST_ERROR}" == "Invalid RPC_BYPASS_PORTS:"* ]]
+done
+
+# 5. Mandatory deny-list ports rejected fail-closed
+LN_TARGET_PORT="9737"
+FORWARDING_PORT="19735"
+for denied_port in "9735" "9736" "53" "9737" "19735" "8080,9735"; do
+    RPC_BYPASS_PORTS="${denied_port}"
+    RPC_BYPASS_PORTS_NORMALIZED="8080"
+    LAST_ERROR=""
+    if normalize_rpc_bypass_ports; then
+        echo "Expected deny-list rejection for: ${denied_port}" >&2
+        exit 1
+    fi
+    [[ "${RPC_BYPASS_PORTS_NORMALIZED}" == "" ]]
+    [[ "${LAST_ERROR}" == "Invalid RPC_BYPASS_PORTS:"* ]]
+done
+
+# 6. write_state exports rpc_bypass_ports and RECONCILE_PERSISTED_GLOBALS persists it
+STATE_FILE="${POLICY_TEST_STATE_FILE}.rpc.state.json"
+RPC_BYPASS_PORTS="10009,8080"
+normalize_rpc_bypass_ports
+write_state
+[[ "$(jq -c '.rpc_bypass_ports' "${STATE_FILE}")" == "[8080,10009]" ]]
+
+RPC_BYPASS_PORTS="off"
+normalize_rpc_bypass_ports
+write_state
+[[ "$(jq -c '.rpc_bypass_ports' "${STATE_FILE}")" == "[]" ]]
+
+found_persisted=0
+for g in "${RECONCILE_PERSISTED_GLOBALS[@]}"; do
+    if [ "${g}" = "RPC_BYPASS_PORTS_NORMALIZED" ]; then
+        found_persisted=1
+    fi
+done
+[[ "${found_persisted}" == "1" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_rpc_bypass_rule_matching_and_helpers_across_iproute2_formats():
+    result = run_bash(
+        r'''
+source "$1"
+
+# 1. Matching across iproute2 formats
+rpc_bypass_rule_matches_line $'32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main' "10.21.21.9" "8080"
+rpc_bypass_rule_matches_line $'32500:\tfrom 10.21.21.9/32 ipproto 6 sport 10009 lookup main' "10.21.21.9" "10009"
+rpc_bypass_rule_matches_line $'32500:\tfrom 10.21.21.9 ipproto ipproto-6 sport 2106 table main' "10.21.21.9" "2106"
+
+if rpc_bypass_rule_matches_line $'32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main' "10.21.21.9" "8080"; then exit 1; fi
+if rpc_bypass_rule_matches_line $'32501:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main' "10.21.21.9" "8080"; then exit 1; fi
+if rpc_bypass_rule_matches_line $'32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup 51820' "10.21.21.9" "8080"; then exit 1; fi
+
+# 2. ensure_rpc_bypass_rules_for_source installs missing, sweeps stale, and is idempotent
+RULES=$'32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main\n32500:\tfrom 10.21.21.9 ipproto 6 sport 9090 lookup main\n32500:\tfrom 10.21.21.9 ipproto tcp sport 8080-8085 lookup main\n'
+ADDED=""
+DELETED=""
+SILENT_DROP_ADD=0
+
+ip() {
+    if [[ "$*" == "rule show pref 32500" ]]; then
+        printf '%s' "${RULES}" | grep '^32500:' || true
+        return 0
+    fi
+    if [[ "$1 $2" == "rule add" ]]; then
+        ADDED+="$*"$'\n'
+        if [ "${SILENT_DROP_ADD}" = "1" ]; then
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ add\ from\ ([^[:space:]]+)\ ipproto\ tcp\ sport\ ([0-9]+)\ table\ main\ pref\ 32500$ ]]; then
+            RULES+=$'32500:\tfrom '"${BASH_REMATCH[1]}"$' ipproto tcp sport '"${BASH_REMATCH[2]}"$' lookup main\n'
+            return 0
+        fi
+        return 1
+    fi
+    if [[ "$1 $2" == "rule del" ]]; then
+        DELETED+="$*"$'\n'
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ ipproto\ (tcp|6|ipproto-6)\ sport\ ([0-9]+(-[0-9]+)?)\ (table|lookup)\ main\ pref\ 32500$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local prt="${BASH_REMATCH[3]}"
+            RULES="$(printf '%s' "${RULES}" | grep -vE "^32500:[[:space:]]+from[[:space:]]+${src//./\\.}(/32)?[[:space:]]+ipproto[[:space:]]+(tcp|6|ipproto-6)[[:space:]]+sport[[:space:]]+${prt}[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$)" || true)"
+            [ -n "${RULES}" ] && RULES+=$'\n'
+            return 0
+        fi
+        return 1
+    fi
+    return 1
+}
+
+RPC_BYPASS_PORTS_NORMALIZED="8080,10009"
+ensure_rpc_bypass_rules_for_source "10.21.21.9"
+[[ "${RPC_BYPASS_CHANGED}" == "1" ]]
+[[ "${DELETED}" == *"sport 9090"* ]]
+[[ "${DELETED}" == *"sport 8080-8085"* ]]
+[[ "${RULES}" == *"to 10.21.21.0/24 lookup main"* ]]
+[[ "${RULES}" == *"sport 8080 lookup main"* ]]
+[[ "${RULES}" == *"sport 10009 lookup main"* ]]
+rpc_bypass_rules_are_synced_for_source "10.21.21.9"
+
+# Idempotent second call
+ADDED=""
+DELETED=""
+ensure_rpc_bypass_rules_for_source "10.21.21.9"
+[[ "${RPC_BYPASS_CHANGED}" == "0" ]]
+[[ -z "${ADDED}" ]]
+[[ -z "${DELETED}" ]]
+
+# Sync fails when an unexpected sport rule appears
+RULES+=$'32500:\tfrom 10.21.21.9 ipproto ipproto-6 sport 7777 lookup main\n'
+if rpc_bypass_rules_are_synced_for_source "10.21.21.9"; then exit 1; fi
+
+# Sync fails when disabled (empty) but sport rules remain
+RPC_BYPASS_PORTS_NORMALIZED=""
+if rpc_bypass_rules_are_synced_for_source "10.21.21.9"; then exit 1; fi
+ensure_rpc_bypass_rules_for_source "10.21.21.9"
+[[ "${RPC_BYPASS_CHANGED}" == "1" ]]
+rpc_bypass_rules_are_synced_for_source "10.21.21.9"
+[[ "${RULES}" == *"to 10.21.21.0/24 lookup main"* ]]
+[[ "${RULES}" != *"sport"* ]]
+
+# Fail-closed when ip rule add exits 0 but rule is missing from ip rule show pref 32500
+SILENT_DROP_ADD=1
+RPC_BYPASS_PORTS_NORMALIZED="8080"
+LAST_ERROR=""
+if ensure_rpc_bypass_rules_for_source "10.21.21.9"; then exit 1; fi
+[[ -n "${LAST_ERROR}" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_secure_mode_rpc_bypass_lifecycle_fail_closed_and_tight_greps():
+    result = run_bash(
+        r'''
+source "$1"
+
+K3S_MODE="false"
+SECURE_MODE="true"
+DOCKER_TARGET_IP="10.21.21.9"
+UMBREL_LND_IP="10.21.21.9"
+UMBREL_CLN_IP="10.21.21.96"
+TARGET_IMPL="lnd"
+LN_TARGET_PORT="9735"
+FORWARDING_PORT="19735"
+WG_IFACE="tunnelsatsv2"
+
+get_target_subnet() { printf '10.21.21.0/24\n'; }
+fail_closed_policy_prerequisites_are_synced() { return 0; }
+reconcile_kill_switch_is_clear() { return 0; }
+
+RULES=""
+FAIL_SUBNET_ADD=0
+
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '%s' "${RULES}"
+        return 0
+    fi
+    if [[ "$*" == "rule show pref "* ]]; then
+        local pref="${4}"
+        printf '%s' "${RULES}" | grep "^${pref}:" || true
+        return 0
+    fi
+    if [[ "$1 $2" == "rule add" ]]; then
+        case "$*" in
+            "rule add from "*" blackhole pref 32765")
+                RULES+=$'32765:\tfrom '"$4"$' blackhole\n'
+                return 0
+                ;;
+            "rule add from "*" ipproto tcp sport "*" table main pref 32500")
+                RULES+=$'32500:\tfrom '"$4"$' ipproto tcp sport '"$8"$' lookup main\n'
+                return 0
+                ;;
+            "rule add from "*" to "*" table main pref 32500")
+                if [ "${FAIL_SUBNET_ADD}" = "1" ]; then
+                    return 1
+                fi
+                RULES+=$'32500:\tfrom '"$4"$' to '"$6"$' lookup main\n'
+                return 0
+                ;;
+            "rule add from "*" table 51820 pref 32764")
+                RULES+=$'32764:\tfrom '"$4"$' lookup 51820\n'
+                return 0
+                ;;
+            *) return 1 ;;
+        esac
+    fi
+    if [[ "$1 $2" == "rule del" ]]; then
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ ipproto\ (tcp|6|ipproto-6)\ sport\ ([0-9]+)\ (table|lookup)\ main\ pref\ 32500$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local prt="${BASH_REMATCH[3]}"
+            RULES="$(printf '%s' "${RULES}" | grep -vE "^32500:[[:space:]]+from[[:space:]]+${src//./\\.}(/32)?[[:space:]]+ipproto[[:space:]]+(tcp|6|ipproto-6)[[:space:]]+sport[[:space:]]+${prt}[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$)" || true)"
+            [ -n "${RULES}" ] && RULES+=$'\n'
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ to\ ([^[:space:]]+)\ table\ main\ pref\ 32500$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local sub="${BASH_REMATCH[2]}"
+            RULES="$(printf '%s' "${RULES}" | grep -vF "from ${src} to ${sub}" || true)"
+            [ -n "${RULES}" ] && RULES+=$'\n'
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ table\ 51820\ pref\ 32764$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            RULES="$(printf '%s' "${RULES}" | grep -vF "32764:"$'\t'"from ${src} lookup 51820" || true)"
+            [ -n "${RULES}" ] && RULES+=$'\n'
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ blackhole\ pref\ 32765$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            RULES="$(printf '%s' "${RULES}" | grep -vF "32765:"$'\t'"from ${src} blackhole" || true)"
+            [ -n "${RULES}" ] && RULES+=$'\n'
+            return 0
+        fi
+        return 0
+    fi
+    if [[ "$*" == "-4 addr show dev "* ]]; then
+        printf '    inet 10.9.0.2/24 scope global %s\n' "${WG_IFACE}"
+        return 0
+    fi
+    if [[ "$1" == "route" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+iptables() {
+    if [[ "$*" == "-S FORWARD" ]]; then
+        printf '%s\n' \
+            "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
+            "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
+        return 0
+    fi
+    return 0
+}
+
+# 1. Invalid RPC_BYPASS_PORTS fails closed AFTER installing pref 32765 blackhole
+RPC_BYPASS_PORTS="9735"
+if ensure_policy_routing; then exit 1; fi
+[[ "${LAST_ERROR}" == "Invalid RPC_BYPASS_PORTS:"* ]]
+[[ "${RULES}" == *$'32765:\tfrom 10.21.21.9 blackhole'* ]]
+[[ "${RULES}" != *"32500:"* ]]
+[[ "${RULES}" != *"32764:"* ]]
+
+# 2. Valid Secure Mode installs LND sport bypasses and sweeps stale sport rules on other_ip
+RULES+=$'32500:\tfrom 10.21.21.96 ipproto tcp sport 2106 lookup main\n'
+RULES+=$'32500:\tfrom 10.21.21.96 to 10.21.21.0/24 lookup main\n'
+RPC_BYPASS_PORTS=""
+ensure_policy_routing
+[[ "${RULES}" == *$'32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main'* ]]
+[[ "${RULES}" == *$'32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main'* ]]
+[[ "${RULES}" == *$'32500:\tfrom 10.21.21.9 ipproto tcp sport 10009 lookup main'* ]]
+[[ "${RULES}" != *"10.21.21.96"* ]]
+ipv4_rules_are_synced
+
+# 3. Missing sport rule fails ipv4_rules_are_synced
+RULES="$(printf '%s' "${RULES}" | grep -vF "sport 10009" || true)"$'\n'
+if ipv4_rules_are_synced; then exit 1; fi
+
+# 4. Tightened line 7150 fallback grep: sport rule at pref 32500 MUST NOT mask failed to-subnet add
+RULES=$'32765:\tfrom 10.21.21.9 blackhole\n32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main\n'
+FAIL_SUBNET_ADD=1
+LAST_ERROR=""
+if ensure_policy_routing; then exit 1; fi
+[[ "${LAST_ERROR}" == *"Failed to add local bypass rule"* ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_docker_automatic_mode_rpc_bypass_multi_endpoint_stale_sweep_and_tight_greps():
+    result = run_bash(
+        r'''
+source "$1"
+
+K3S_MODE="false"
+SECURE_MODE="false"
+TARGET_CONTAINER_NAME="core-lightning_bitcoind_1"
+TARGET_IMPL="cln"
+DOCKER_TARGET_IP="10.9.9.9"
+DOCKER_NETWORK_SUBNET="10.9.9.0/25"
+BRIDGE_NAME="br-123456789abc"
+LN_TARGET_PORT="9736"
+FORWARDING_PORT="19735"
+WG_IFACE="tunnelsatsv2"
+
+refresh_docker_target_endpoints() {
+    TARGET_IPV4_ENDPOINTS=(
+        "10.9.9.9|10.9.9.0/25|10.9.9.1|1|101"
+        "10.21.21.9|10.21.0.0/16|10.21.0.1|0|100"
+    )
+}
+fail_closed_policy_prerequisites_are_synced() { return 0; }
+reconcile_kill_switch_is_clear() { return 0; }
+verify_docker_target_routes() { return 0; }
+check_docker_bridge_rp_filter() { return 0; }
+
+RULES=""
+FAIL_BRIDGE_BYPASS_ADD=0
+
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '%s' "${RULES}"
+        return 0
+    fi
+    if [[ "$*" == "rule show pref "* ]]; then
+        local pref="${4}"
+        printf '%s' "${RULES}" | grep "^${pref}:" || true
+        return 0
+    fi
+    if [[ "$1 $2" == "rule add" ]]; then
+        case "$*" in
+            "rule add from "*" blackhole pref 32765")
+                RULES+=$'32765:\tfrom '"$4"$' blackhole\n'
+                return 0
+                ;;
+            "rule add from 10.9.9.0/25 to 10.9.9.0/25 table main pref 32500")
+                if [ "${FAIL_BRIDGE_BYPASS_ADD}" = "1" ]; then
+                    return 1
+                fi
+                RULES+=$'32500:\tfrom 10.9.9.0/25 to 10.9.9.0/25 lookup main\n'
+                return 0
+                ;;
+            "rule add from "*" ipproto tcp sport "*" table main pref 32500")
+                RULES+=$'32500:\tfrom '"$4"$' ipproto tcp sport '"$8"$' lookup main\n'
+                return 0
+                ;;
+            "rule add from "*" to "*" table main pref 32500")
+                RULES+=$'32500:\tfrom '"$4"$' to '"$6"$' lookup main\n'
+                return 0
+                ;;
+            "rule add from "*" table 51820 pref 32764")
+                RULES+=$'32764:\tfrom '"$4"$' lookup 51820\n'
+                return 0
+                ;;
+            "rule add from "*" table 51820 pref 32763")
+                RULES+=$'32763:\tfrom '"$4"$' lookup 51820\n'
+                return 0
+                ;;
+            *) return 1 ;;
+        esac
+    fi
+    if [[ "$1 $2" == "rule del" ]]; then
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ ipproto\ (tcp|6|ipproto-6)\ sport\ ([0-9]+)\ (table|lookup)\ main\ pref\ 32500$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local prt="${BASH_REMATCH[3]}"
+            RULES="$(printf '%s' "${RULES}" | grep -vE "^32500:[[:space:]]+from[[:space:]]+${src//./\\.}(/32)?[[:space:]]+ipproto[[:space:]]+(tcp|6|ipproto-6)[[:space:]]+sport[[:space:]]+${prt}[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$)" || true)"
+            [ -n "${RULES}" ] && RULES+=$'\n'
+            return 0
+        fi
+        return 0
+    fi
+    if [[ "$*" == "-4 addr show dev "* ]]; then
+        printf '    inet 10.9.0.2/24 scope global %s\n' "${WG_IFACE}"
+        return 0
+    fi
+    if [[ "$1" == "route" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+iptables() {
+    if [[ "$*" == "-S FORWARD" ]]; then
+        printf '%s\n' \
+            "-A FORWARD -i tunnelsatsv2 -o br-123456789abc -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT" \
+            "-A FORWARD -i tunnelsatsv2 -o br-123456789abc -d 10.9.9.9 -p tcp --dport 9736 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
+        return 0
+    fi
+    return 0
+}
+
+# 1. Invalid RPC_BYPASS_PORTS fails closed AFTER installing pref 32765 blackholes for all endpoints
+RPC_BYPASS_PORTS="53"
+if ensure_docker_source_policy_rules; then exit 1; fi
+[[ "${LAST_ERROR}" == "Invalid RPC_BYPASS_PORTS:"* ]]
+[[ "${RULES}" == *$'32765:\tfrom 10.9.9.9 blackhole'* ]]
+[[ "${RULES}" == *$'32765:\tfrom 10.21.21.9 blackhole'* ]]
+[[ "${RULES}" != *"32500:"* ]]
+[[ "${RULES}" != *"32764:"* ]]
+
+# 2. Valid CLN installs sport 2106,2107,2110 for BOTH endpoints (10.9.9.9 and 10.21.21.9)
+RPC_BYPASS_PORTS=""
+ensure_policy_routing
+for ep in "10.9.9.9" "10.21.21.9"; do
+    for prt in 2106 2107 2110; do
+        [[ "${RULES}" == *"32500:"$'\t'"from ${ep} ipproto tcp sport ${prt} lookup main"* ]]
+    done
+done
+ipv4_rules_are_synced
+
+# 3. Missing bridge local-to-local rule MUST NOT be masked by sport rules in ipv4_rules_are_synced or ensure_policy_routing
+RULES="$(printf '%s' "${RULES}" | grep -vF "from 10.9.9.0/25 to 10.9.9.0/25" || true)"$'\n'
+if ipv4_rules_are_synced; then exit 1; fi
+
+FAIL_BRIDGE_BYPASS_ADD=1
+LAST_ERROR=""
+if ensure_policy_routing; then exit 1; fi
+[[ "${LAST_ERROR}" == *"Failed to add local-to-local bypass rule"* ]]
+FAIL_BRIDGE_BYPASS_ADD=0
+
+# 4. Stale endpoint sweep removes sport rules for retired source
+MANAGED_DOCKER_IPV4_ENDPOINTS=(
+    "10.9.9.9|10.9.9.0/25|10.9.9.1|1|101"
+    "10.21.21.9|10.21.0.0/16|10.21.0.1|0|100"
+    "10.21.0.99|10.21.0.0/16|10.21.0.1|0|100"
+)
+RULES+=$'32500:\tfrom 10.21.0.99 ipproto tcp sport 2106 lookup main\n'
+remove_stale_docker_source_policy_rules
+[[ "${DOCKER_STALE_POLICY_CHANGED}" == "1" ]]
+[[ "${RULES}" != *"from 10.21.0.99 ipproto tcp sport 2106"* ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_rpc_bypass_cleanup_keep_tunnel_vs_full_decommission_and_k3s_exclusion():
+    result = run_bash(
+        r'''
+source "$1"
+
+remove_tagged_iptables_rules() { :; }
+cleanup_legacy_connmark_mangle_rules() { :; }
+cleanup_ipv6_containment() { :; }
+get_target_subnet() { printf '10.21.21.0/24\n'; }
+wg() { return 1; }
+wg-quick() { return 0; }
+iptables() { return 0; }
+ip6tables() { return 0; }
+
+# 1. --keep-tunnel preserves sport rules at pref 32500 while removing to-subnet and 51820
+K3S_MODE="false"
+SECURE_MODE="false"
+DOCKER_TARGET_IP="10.9.9.9"
+DOCKER_NETWORK_SUBNET="10.9.9.0/25"
+MANAGED_DOCKER_IPV4_ENDPOINTS=(
+    "10.9.9.9|10.9.9.0/25|10.9.9.1|1|101"
+    "10.21.21.9|10.21.0.0/16|10.21.0.1|0|100"
+)
+DOCKER_POLICY_STATE_LOADED="true"
+persist_managed_docker_policy_state
+
+RULES=$'32500:\tfrom 10.9.9.9 to 10.9.9.0/25 lookup main\n32500:\tfrom 10.9.9.9 ipproto tcp sport 8080 lookup main\n32500:\tfrom 10.21.21.9 to 10.21.0.0/16 lookup main\n32500:\tfrom 10.21.21.9 ipproto tcp sport 8080 lookup main\n32500:\tfrom 10.21.21.96 ipproto tcp sport 2106 lookup main\n32500:\tfrom 10.9.9.0/25 to 10.9.9.0/25 lookup main\n32764:\tfrom 10.9.9.9 lookup 51820\n32764:\tfrom 10.21.21.9 lookup 51820\n32765:\tfrom 10.9.9.9 blackhole\n32765:\tfrom 10.21.21.9 blackhole\n'
+
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '%s' "${RULES}"
+        return 0
+    fi
+    if [[ "$*" == "rule show pref "* ]]; then
+        local pref="${4}"
+        printf '%s' "${RULES}" | grep "^${pref}:" || true
+        return 0
+    fi
+    if [[ "$1 $2" == "rule del" ]]; then
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ ipproto\ (tcp|6|ipproto-6)\ sport\ ([0-9]+)\ (table|lookup)\ main\ pref\ 32500$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local prt="${BASH_REMATCH[3]}"
+            RULES="$(printf '%s' "${RULES}" | grep -vE "^32500:[[:space:]]+from[[:space:]]+${src//./\\.}(/32)?[[:space:]]+ipproto[[:space:]]+(tcp|6|ipproto-6)[[:space:]]+sport[[:space:]]+${prt}[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$)" || true)"
+            [ -n "${RULES}" ] && RULES+=$'\n'
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ to\ ([^[:space:]]+)\ table\ main\ pref\ 32500$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local sub="${BASH_REMATCH[2]}"
+            RULES="$(printf '%s' "${RULES}" | grep -vF "32500:"$'\t'"from ${src} to ${sub}" || true)"
+            [ -n "${RULES}" ] && RULES+=$'\n'
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ table\ 51820\ pref\ 32764$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            RULES="$(printf '%s' "${RULES}" | grep -vF "32764:"$'\t'"from ${src} lookup 51820" || true)"
+            [ -n "${RULES}" ] && RULES+=$'\n'
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ blackhole\ pref\ ([0-9]+)$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local prf="${BASH_REMATCH[2]}"
+            RULES="$(printf '%s' "${RULES}" | grep -vF "${prf}:"$'\t'"from ${src} blackhole" || true)"
+            [ -n "${RULES}" ] && RULES+=$'\n'
+            return 0
+        fi
+        return 0
+    fi
+    return 0
+}
+
+cleanup_dataplane "--keep-tunnel"
+[[ "${RULES}" == *"from 10.9.9.9 ipproto tcp sport 8080 lookup main"* ]]
+[[ "${RULES}" == *"from 10.21.21.9 ipproto tcp sport 8080 lookup main"* ]]
+[[ "${RULES}" == *"32765:"$'\t'"from 10.9.9.9 blackhole"* ]]
+[[ "${RULES}" != *"from 10.9.9.9 to 10.9.9.0/25"* ]]
+[[ "${RULES}" != *"32764:"* ]]
+
+# 2. Full cleanup / decommission removes ALL sport rules and passes _verify_dataplane_decommissioned_inner
+DECOMMISSION_SAVED_DOCKER_ENDPOINTS=("${MANAGED_DOCKER_IPV4_ENDPOINTS[@]}")
+DECOMMISSION_SAVED_IPV6_ADDRESSES=()
+DECOMMISSION_SAVED_IPV6_TABLE_MANAGED="false"
+cleanup_dataplane
+[[ "${RULES}" != *"sport"* ]]
+[[ "${RULES}" != *"32500:"* ]]
+[[ "${#MANAGED_DOCKER_IPV4_ENDPOINTS[@]}" == "0" ]]
+_verify_dataplane_decommissioned_inner
+
+# 3. K3S_MODE=true MUST NOT install any sport rules at pref 32500
+K3S_MODE="true"
+SECURE_MODE="false"
+TARGET_IMPL="lnd"
+DOCKER_TARGET_IP="10.42.1.7"
+RPC_BYPASS_PORTS="8080,10009"
+K3S_BYPASS_CIDRS="10.42.0.0/16"
+K3S_BYPASS_RULE_PREF="32500"
+K3S_TUNNEL_RULE_PREF="32764"
+K3S_BLACKHOLE_RULE_PREF="32765"
+K3S_RULE_PROTOCOL="200"
+K3S_ADDED=""
+remove_legacy_k3s_fwmark_rules() { K3S_LEGACY_POLICY_CHANGED="0"; return 0; }
+ensure_k3s_policy_table_defaults() { K3S_TABLE_CHANGED="0"; return 0; }
+remove_stale_k3s_policy_rules() { return 0; }
+ensure_k3s_unknown_pod_containment() { return 0; }
+RULES=""
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '%s' "${RULES}"
+        return 0
+    fi
+    if [[ "$*" == "rule show pref "* ]]; then
+        local pref="${4}"
+        printf '%s' "${RULES}" | grep "^${pref}:" || true
+        return 0
+    fi
+    if [[ "$1 $2" == "rule add" ]]; then
+        K3S_ADDED+="$*"$'\n'
+        case "$*" in
+            "rule add from "*" blackhole protocol 200 pref 32765")
+                RULES+=$'32765:\tfrom '"$4"$' blackhole proto 200\n'
+                return 0
+                ;;
+            "rule add from "*" to "*" table main protocol 200 pref 32500")
+                RULES+=$'32500:\tfrom '"$4"$' to '"$6"$' lookup main proto 200\n'
+                return 0
+                ;;
+            "rule add from "*" table 51820 protocol 200 pref 32764")
+                RULES+=$'32764:\tfrom '"$4"$' lookup 51820 proto 200\n'
+                return 0
+                ;;
+            *) return 1 ;;
+        esac
+    fi
+    if [[ "$*" == "-4 addr show dev "* ]]; then
+        printf '    inet 10.9.0.2/24 scope global %s\n' "${WG_IFACE}"
+        return 0
+    fi
+    if [[ "$1" == "route" ]]; then
+        return 0
+    fi
+    return 0
+}
+ensure_policy_routing
+[[ "${K3S_ADDED}" != *"sport"* ]]
+[[ "${RULES}" != *"sport"* ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_forward_in_hardening_all_modes_and_legacy_broad_rule_rejection():
+    result = run_bash(
+        r'''
+source "$1"
+
+WG_IFACE="tunnelsatsv2"
+FORWARDING_PORT="19735"
+LN_TARGET_PORT="9735"
+BRIDGE_NAME="br-abcdef012345"
+DOCKER_NETWORK_SUBNET="10.9.9.0/25"
+
+fail_closed_policy_prerequisites_are_synced() { return 0; }
+reconcile_kill_switch_is_clear() { return 0; }
+get_target_subnet() { printf '10.21.21.0/24\n'; }
+cleanup_legacy_connmark_mangle_rules() { LEGACY_MANGLE_RULES_REMOVED="0"; return 0; }
+ensure_k3s_dns_protection() { K3S_DNS_CHANGED="0"; return 0; }
+k3s_candidate_pod_guards_are_synced() { return 0; }
+k3s_dns_protection_is_synced() { return 0; }
+verify_k3s_target_routes() { return 0; }
+verify_docker_target_routes() { return 0; }
+docker_source_policy_rules_are_synced() { return 0; }
+
+# Minimal stateful filter FORWARD + nat mock
+FWD_RULES=""
+NAT_PREROUTING=""
+NAT_POSTROUTING=""
+
+remove_tagged_iptables_rules() {
+    local tbl="$1" chain="$2" tag="$3"
+    if [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+        FWD_RULES="$(printf '%s' "${FWD_RULES}" | grep -vF "${tag}" || true)"
+        if [ -n "${FWD_RULES}" ]; then FWD_RULES+=$'\n'; fi
+    elif [ "${tbl}" = "nat" ] && [ "${chain}" = "PREROUTING" ]; then
+        NAT_PREROUTING="$(printf '%s' "${NAT_PREROUTING}" | grep -vF "${tag}" || true)"
+        if [ -n "${NAT_PREROUTING}" ]; then NAT_PREROUTING+=$'\n'; fi
+    elif [ "${tbl}" = "nat" ] && [ "${chain}" = "POSTROUTING" ]; then
+        NAT_POSTROUTING="$(printf '%s' "${NAT_POSTROUTING}" | grep -vF "${tag}" || true)"
+        if [ -n "${NAT_POSTROUTING}" ]; then NAT_POSTROUTING+=$'\n'; fi
+    fi
+    return 0
+}
+
+iptables() {
+    local tbl="filter"
+    if [ "$1" = "-t" ]; then
+        tbl="$2"
+        shift 2
+    fi
+    local op="$1"
+    local chain="$2"
+    shift 2
+    if [ "${op}" = "-S" ]; then
+        if [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+            printf '%s' "${FWD_RULES}"
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "PREROUTING" ]; then
+            printf '%s' "${NAT_PREROUTING}"
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "POSTROUTING" ]; then
+            printf '%s' "${NAT_POSTROUTING}"
+        fi
+        return 0
+    fi
+    if [ "${op}" = "-I" ]; then
+        if [[ "$1" =~ ^[0-9]+$ ]]; then
+            shift
+        fi
+        local rule="-A ${chain} $*"
+        if [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+            FWD_RULES+="${rule}"$'\n'
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "PREROUTING" ]; then
+            NAT_PREROUTING+="${rule}"$'\n'
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "POSTROUTING" ]; then
+            NAT_POSTROUTING="${rule}"$'\n'"${NAT_POSTROUTING}"
+        fi
+        return 0
+    fi
+    if [ "${op}" = "-C" ]; then
+        local rule="-A ${chain} $*"
+        if [ "${tbl}" = "filter" ] && [ "${chain}" = "FORWARD" ]; then
+            printf '%s' "${FWD_RULES}" | grep -qxF -- "${rule}"
+            return $?
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "PREROUTING" ]; then
+            printf '%s' "${NAT_PREROUTING}" | grep -qxF -- "${rule}"
+            return $?
+        elif [ "${tbl}" = "nat" ] && [ "${chain}" = "POSTROUTING" ]; then
+            printf '%s' "${NAT_POSTROUTING}" | grep -qxF -- "${rule}"
+            return $?
+        fi
+    fi
+    return 0
+}
+
+# --- Case A: Secure Mode ---
+K3S_MODE="false"
+SECURE_MODE="true"
+TARGET_IMPL="lnd"
+DOCKER_TARGET_IP="10.21.21.9"
+RPC_BYPASS_PORTS="off"
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '32500:\tfrom 10.21.21.9 to 10.21.21.0/24 lookup main\n32764:\tfrom 10.21.21.9 lookup 51820\n'
+        return 0
+    fi
+    return 0
+}
+
+# Seed legacy broad rule
+FWD_RULES=$'-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m comment --comment tunnelsats-forward-in -j ACCEPT\n'
+NAT_PREROUTING=""
+NAT_POSTROUTING=""
+
+ensure_nat_forward_rules
+[[ "${NAT_CHANGED}" == "1" ]]
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-forward-in')" == "2" ]]
+printf '%s' "${FWD_RULES}" | grep -qxF -- "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT"
+printf '%s' "${FWD_RULES}" | grep -qxF -- "-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
+ipv4_rules_are_synced
+
+# Idempotent second call
+ensure_nat_forward_rules
+[[ "${NAT_CHANGED}" == "0" ]]
+
+# Extra legacy broad rule alongside the 2 hardened rules MUST fail ipv4_rules_are_synced
+FWD_RULES+=$'-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m comment --comment tunnelsats-forward-in -j ACCEPT\n'
+if ipv4_rules_are_synced; then exit 1; fi
+ensure_nat_forward_rules
+[[ "${NAT_CHANGED}" == "1" ]]
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-forward-in')" == "2" ]]
+ipv4_rules_are_synced
+
+# Missing NEW P2P rule fails ipv4_rules_are_synced
+FWD_RULES="$(printf '%s' "${FWD_RULES}" | grep -vF -- '--ctstate NEW' || true)"$'\n'
+if ipv4_rules_are_synced; then exit 1; fi
+
+# --- Case B: Docker Automatic Mode ---
+K3S_MODE="false"
+SECURE_MODE="false"
+DOCKER_TARGET_IP="10.9.9.9"
+LN_TARGET_PORT="9736"
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '32500:\tfrom 10.9.9.0/25 to 10.9.9.0/25 lookup main\n32763:\tfrom 10.9.9.1 lookup 51820\n32764:\tfrom 10.9.9.0/25 lookup 51820\n'
+        return 0
+    fi
+    if [[ "$*" == "rule show pref 32500" ]]; then
+        printf '32500:\tfrom 10.9.9.0/25 to 10.9.9.0/25 lookup main\n'
+        return 0
+    fi
+    if [[ "$*" == "rule show pref 32763" ]]; then
+        printf '32763:\tfrom 10.9.9.1 lookup 51820\n'
+        return 0
+    fi
+    return 0
+}
+
+FWD_RULES=$'-A FORWARD -i tunnelsatsv2 -o br-abcdef012345 -m comment --comment tunnelsats-forward-in -j ACCEPT\n'
+NAT_PREROUTING=""
+NAT_POSTROUTING=""
+
+ensure_nat_forward_rules
+[[ "${NAT_CHANGED}" == "1" ]]
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-forward-in')" == "2" ]]
+printf '%s' "${FWD_RULES}" | grep -qxF -- "-A FORWARD -i tunnelsatsv2 -o br-abcdef012345 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment tunnelsats-forward-in -j ACCEPT"
+printf '%s' "${FWD_RULES}" | grep -qxF -- "-A FORWARD -i tunnelsatsv2 -o br-abcdef012345 -d 10.9.9.9 -p tcp --dport 9736 -m conntrack --ctstate NEW -m comment --comment tunnelsats-forward-in -j ACCEPT"
+ipv4_rules_are_synced
+
+# Extra legacy broad rule in Docker Automatic Mode fails sync and gets cleaned
+FWD_RULES+=$'-A FORWARD -i tunnelsatsv2 -o br-abcdef012345 -m comment --comment tunnelsats-forward-in -j ACCEPT\n'
+if ipv4_rules_are_synced; then exit 1; fi
+ensure_nat_forward_rules
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-forward-in')" == "2" ]]
+ipv4_rules_are_synced
+
+# --- Case C: k3s Mode ---
+K3S_MODE="true"
+SECURE_MODE="false"
+DOCKER_TARGET_IP="10.42.1.7"
+LN_TARGET_PORT="9735"
+K3S_BYPASS_CIDRS="10.42.0.0/16"
+K3S_BYPASS_RULE_PREF="32500"
+K3S_TUNNEL_RULE_PREF="32764"
+K3S_BLACKHOLE_RULE_PREF="32765"
+K3S_RULE_PROTOCOL="200"
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '32500:\tfrom 10.42.1.7 to 10.42.0.0/16 lookup main proto 200\n32764:\tfrom 10.42.1.7 lookup 51820 proto 200\n32765:\tfrom 10.42.1.7 blackhole proto 200\n'
+        return 0
+    fi
+    if [[ "$*" == "rule show pref 32500" ]]; then
+        printf '32500:\tfrom 10.42.1.7 to 10.42.0.0/16 lookup main proto 200\n'
+        return 0
+    fi
+    if [[ "$*" == "rule show pref 32765" ]]; then
+        printf '32765:\tfrom 10.42.1.7 blackhole proto 200\n'
+        return 0
+    fi
+    if [[ "$*" == "route show table 51820" ]]; then
+        printf 'default dev tunnelsatsv2 metric 2\nblackhole default metric 3\n'
+        return 0
+    fi
+    return 0
+}
+
+FWD_RULES=""
+NAT_PREROUTING=""
+NAT_POSTROUTING=""
+ensure_nat_forward_rules
+[[ "$(printf '%s' "${FWD_RULES}" | grep -c 'tunnelsats-forward-in')" == "2" ]]
+ipv4_rules_are_synced
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_docker_automatic_mode_rp_filter_diagnostic_check():
+    result = run_bash(
+        r'''
+source "$1"
+
+CONF_DIR="${POLICY_TEST_STATE_FILE}.proc_conf"
+BRIDGE_NAME="br-test123456"
+mkdir -p "${CONF_DIR}/all" "${CONF_DIR}/${BRIDGE_NAME}"
+PROC_SYS_NET_IPV4_CONF_DIR="${CONF_DIR}"
+K3S_MODE="false"
+SECURE_MODE="false"
+RPC_BYPASS_PORTS_NORMALIZED="8080,10009"
+
+err_file="${POLICY_TEST_STATE_FILE}.rpfilter.stderr"
+
+# 1. all=1, bridge=0 -> max=1 -> WARN with sysctl advice, rc 0
+printf '1\n' > "${CONF_DIR}/all/rp_filter"
+printf '0\n' > "${CONF_DIR}/${BRIDGE_NAME}/rp_filter"
+check_docker_bridge_rp_filter 2>"${err_file}"
+[[ "$(cat "${err_file}")" == *"[WARN]"* ]]
+[[ "$(cat "${err_file}")" == *"sudo sysctl -w net.ipv4.conf.all.rp_filter=2"* ]]
+
+# 2. all=0, bridge=1 -> max=1 -> WARN
+printf '0\n' > "${CONF_DIR}/all/rp_filter"
+printf '1\n' > "${CONF_DIR}/${BRIDGE_NAME}/rp_filter"
+check_docker_bridge_rp_filter 2>"${err_file}"
+[[ "$(cat "${err_file}")" == *"[WARN]"* ]]
+
+# 3. all=1, bridge=1 -> max=1 -> WARN
+printf '1\n' > "${CONF_DIR}/all/rp_filter"
+printf '1\n' > "${CONF_DIR}/${BRIDGE_NAME}/rp_filter"
+check_docker_bridge_rp_filter 2>"${err_file}"
+[[ "$(cat "${err_file}")" == *"[WARN]"* ]]
+
+# 4. all=2, bridge=1 -> max=2 (loose) -> NO WARN
+printf '2\n' > "${CONF_DIR}/all/rp_filter"
+printf '1\n' > "${CONF_DIR}/${BRIDGE_NAME}/rp_filter"
+check_docker_bridge_rp_filter 2>"${err_file}"
+[[ ! -s "${err_file}" ]]
+
+# 5. all=0, bridge=0 -> max=0 -> NO WARN
+printf '0\n' > "${CONF_DIR}/all/rp_filter"
+printf '0\n' > "${CONF_DIR}/${BRIDGE_NAME}/rp_filter"
+check_docker_bridge_rp_filter 2>"${err_file}"
+[[ ! -s "${err_file}" ]]
+
+# 6. Disabled RPC bypass -> NO WARN even when all=1, bridge=1
+printf '1\n' > "${CONF_DIR}/all/rp_filter"
+printf '1\n' > "${CONF_DIR}/${BRIDGE_NAME}/rp_filter"
+RPC_BYPASS_PORTS_NORMALIZED=""
+check_docker_bridge_rp_filter 2>"${err_file}"
+[[ ! -s "${err_file}" ]]
+
+# 7. Non-Docker modes -> NO WARN
+RPC_BYPASS_PORTS_NORMALIZED="8080,10009"
+SECURE_MODE="true"
+check_docker_bridge_rp_filter 2>"${err_file}"
+[[ ! -s "${err_file}" ]]
+
+SECURE_MODE="false"
+K3S_MODE="true"
+check_docker_bridge_rp_filter 2>"${err_file}"
+[[ ! -s "${err_file}" ]]
+
+# 8. Missing directory -> silent rc 0
+K3S_MODE="false"
+PROC_SYS_NET_IPV4_CONF_DIR="${CONF_DIR}.missing"
+check_docker_bridge_rp_filter 2>"${err_file}"
+[[ ! -s "${err_file}" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
 
 
 

@@ -132,6 +132,39 @@ Once TunnelSats has decommissioned its fail-closed guards and disconnected from 
 >
 > Because your WireGuard private key is generated locally and is never stored on TunnelSats servers, **we cannot recreate a lost `tunnelsats.conf` file**. Always download a backup copy from the **Backup** tab (or the **Uninstall** tab) before uninstalling so you can re-import it on the **Subscribe / Import** tab if you reinstall in the future.
 
+### 10. How do remote wallets (Zeus, Tailscale, LAN) connect to my Lightning node while TunnelSats is active, and how do I customize RPC bypass ports?
+
+TunnelSats automatically exempts Lightning RPC, REST, and WebSocket reply traffic using native `ip rule` policy rules (`pref 32500`). This allows remote wallets such as **Zeus** to connect over your local LAN (`192.168.x.x`), **Tailscale**, ZeroTier, or reverse proxies without asymmetric routing drops, while all Lightning P2P traffic remains strictly inside the WireGuard tunnel (`table 51820`).
+
+**Default bypassed ports:**
+- **LND:** `8080` (REST), `10009` (gRPC)
+- **Core Lightning (CLN):** `2106` (WebSocket), `2107` (REST), `2110` (gRPC)
+
+**Customizing via `.env` (survives Umbrel app updates):**
+Create or edit the `.env` file for your installed TunnelSats edition:
+- **Official Umbrel App Store (`tunnelsats`):** `~/umbrel/app-data/tunnelsats/.env`
+- **Community Store (`tunnelsats-community`):** `~/umbrel/app-data/tunnelsats-community/.env`
+
+Add `RPC_BYPASS_PORTS` to that `.env` file and restart the TunnelSats app:
+
+```bash
+# Example 1: Custom comma-separated port list (replaces defaults)
+RPC_BYPASS_PORTS=8080,10009,8443
+
+# Example 2: Disable RPC port bypass completely
+RPC_BYPASS_PORTS=none
+```
+
+> [!WARNING]
+> **Security guardrail:** P2P and DNS ports (`9735`, `9736`, `53`, your detected Lightning P2P port, and your WireGuard forwarding port) are hard-blocked. Entering any forbidden port causes reconciliation to fail closed so your node cannot leak P2P or DNS traffic outside WireGuard.
+
+**Troubleshooting (Community Automatic Mode, `SECURE_MODE=false`):**
+If non-local RPC replies (for example over Tailscale) still time out on a host configured with strict reverse-path filtering (`rp_filter=1`), switch the host to loose reverse-path filtering:
+
+```bash
+sudo sysctl -w net.ipv4.conf.all.rp_filter=2
+```
+
 ---
 
 ### Troubleshooting: I uninstalled via the App Store first, and now my node is offline!

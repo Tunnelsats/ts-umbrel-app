@@ -152,7 +152,7 @@ def classify_widget_shield(status_dict: Dict[str, Any]) -> Tuple[str, str, str, 
     ):
         return ("conflict", shield_title, "🟠 Conflict", node_short)
 
-    if vpn_active and status_dict.get("target_switch_pending"):
+    if vpn_active and not decommissioned and status_dict.get("target_switch_pending"):
         return ("syncing", shield_title, "🟡 Syncing", node_short)
 
     if (

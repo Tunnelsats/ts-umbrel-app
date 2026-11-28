@@ -887,3 +887,28 @@ def test_widgets_report_blocked_when_verification_pending_coexists_with_kill_swi
         assert overview_widget["progressLabel"] == "Fail-closed block active"
 
 
+def test_widgets_decommissioned_returns_setup_not_syncing_even_if_target_switch_pending():
+    """Defense in depth: decommissioned state must classify as Setup, never Syncing."""
+    from widgets import classify_widget_shield
+
+    payload = {
+        "vpn_active": True,
+        "wg_status": "Connected",
+        "target_impl": "lnd",
+        "lnd_detected": True,
+        "lnd_routing_active": False,
+        "rules_synced": False,
+        "decommissioned": True,
+        "target_switch_pending": True,
+        "server_domain": "us3.tunnelsats.com",
+        "announcement_conflicts": [],
+        "announcement_diagnostics": [],
+    }
+    state_key, shield_title, badge_text, node_short = classify_widget_shield(payload)
+    assert state_key == "setup"
+    assert shield_title == "LND Shield"
+    assert badge_text == "🟠 Setup"
+    assert node_short == "LND"
+
+
+
