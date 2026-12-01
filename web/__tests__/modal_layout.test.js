@@ -117,30 +117,107 @@ describe('Rendered Modal Viewport & Scroll Layout (#209)', () => {
         );
 
         let ws = null;
+        let failPending = () => {};
         try {
             const wsUrl = await waitForDebuggerWs(cdpPort);
             ws = new WebSocket(wsUrl);
             await new Promise((resolve, reject) => {
-                ws.addEventListener('open', resolve, { once: true });
-                ws.addEventListener('error', reject, { once: true });
+                const openTimer = setTimeout(() => reject(new Error('Timed out opening Chrome CDP WebSocket')), 10000);
+                ws.addEventListener('open', () => {
+                    clearTimeout(openTimer);
+                    resolve();
+                }, { once: true });
+                ws.addEventListener('error', (err) => {
+                    clearTimeout(openTimer);
+                    reject(err instanceof Error ? err : new Error('Chrome CDP WebSocket error'));
+                }, { once: true });
             });
 
             let seq = 0;
             const pending = new Map();
+            const abortHandlers = new Set();
+            let connectionFailure = null;
+
+            failPending = (reason) => {
+                if (connectionFailure) return;
+                connectionFailure = reason instanceof Error ? reason : new Error(String(reason));
+                for (const { timer, reject } of pending.values()) {
+                    clearTimeout(timer);
+                    reject(connectionFailure);
+                }
+                pending.clear();
+                for (const abort of Array.from(abortHandlers)) {
+                    abort(connectionFailure);
+                }
+                abortHandlers.clear();
+            };
+
+            chrome.once('exit', (code, signal) => {
+                failPending(new Error(`Headless Chrome exited unexpectedly (code=${code}, signal=${signal})`));
+            });
+            chrome.once('error', (err) => failPending(err));
+            ws.addEventListener('close', () => failPending(new Error('Chrome CDP WebSocket closed unexpectedly')));
+            ws.addEventListener('error', () => failPending(new Error('Chrome CDP WebSocket errored')));
+
             ws.addEventListener('message', (event) => {
                 const msg = JSON.parse(event.data);
                 if (msg.id && pending.has(msg.id)) {
-                    const { resolve, reject } = pending.get(msg.id);
+                    const { timer, resolve, reject } = pending.get(msg.id);
+                    clearTimeout(timer);
                     pending.delete(msg.id);
                     if (msg.error) reject(new Error(msg.error.message));
                     else resolve(msg.result);
                 }
             });
 
-            const send = (method, params = {}) => new Promise((resolve, reject) => {
+            const send = (method, params = {}, timeoutMs = 10000) => new Promise((resolve, reject) => {
+                if (connectionFailure) {
+                    reject(connectionFailure);
+                    return;
+                }
                 const id = ++seq;
-                pending.set(id, { resolve, reject });
+                const timer = setTimeout(() => {
+                    pending.delete(id);
+                    reject(new Error(`CDP command ${method} timed out after ${timeoutMs}ms`));
+                }, timeoutMs);
+                pending.set(id, { timer, resolve, reject });
                 ws.send(JSON.stringify({ id, method, params }));
+            });
+
+            const waitForPageLoad = (timeoutMs = 10000) => new Promise((resolve, reject) => {
+                if (connectionFailure) {
+                    reject(connectionFailure);
+                    return;
+                }
+                let settled = false;
+                const cleanup = () => {
+                    clearTimeout(timer);
+                    ws.removeEventListener('message', onMsg);
+                    abortHandlers.delete(onAbort);
+                };
+                const onAbort = (err) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(err);
+                };
+                const onMsg = (event) => {
+                    if (settled) return;
+                    const msg = JSON.parse(event.data);
+                    if (msg.method === 'Page.loadEventFired') {
+                        settled = true;
+                        cleanup();
+                        resolve();
+                    }
+                };
+                const timer = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(new Error(`Page.loadEventFired timed out after ${timeoutMs}ms`));
+                }, timeoutMs);
+                abortHandlers.add(onAbort);
+                ws.addEventListener('message', onMsg);
             });
 
             await send('Page.enable');
@@ -157,16 +234,8 @@ describe('Rendered Modal Viewport & Scroll Layout (#209)', () => {
                     mobile: viewport.mobile,
                 });
 
-                const loadPromise = new Promise((resolve) => {
-                    const onMsg = (event) => {
-                        const msg = JSON.parse(event.data);
-                        if (msg.method === 'Page.loadEventFired') {
-                            ws.removeEventListener('message', onMsg);
-                            resolve();
-                        }
-                    };
-                    ws.addEventListener('message', onMsg);
-                });
+                const loadPromise = waitForPageLoad(10000);
+                loadPromise.catch(() => {});
                 await send('Page.navigate', { url: `http://127.0.0.1:${port}/` });
                 await loadPromise;
 
@@ -270,8 +339,14 @@ describe('Rendered Modal Viewport & Scroll Layout (#209)', () => {
                 });
             }
         } finally {
-            if (ws) ws.close();
-            chrome.kill('SIGKILL');
+            failPending(new Error('Test teardown'));
+            if (ws) {
+                try { ws.close(); } catch {}
+            }
+            try { chrome.kill('SIGKILL'); } catch {}
+            if (typeof server.closeAllConnections === 'function') {
+                server.closeAllConnections();
+            }
             server.close();
             fs.rmSync(userDataDir, { recursive: true, force: true });
         }
