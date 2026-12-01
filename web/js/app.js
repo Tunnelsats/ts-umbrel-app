@@ -3013,10 +3013,12 @@ async function confirmRestartModal(nodeType) {
 
         const overlay = document.createElement('div');
         overlay.id = 'restart-confirmation-modal';
-        overlay.className = 'absolute inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-sm transition-opacity duration-300';
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.className = 'absolute inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/70 px-4 py-4 backdrop-blur-sm transition-opacity duration-300 ts-modal-overlay';
 
         const panel = document.createElement('div');
-        panel.className = 'w-full max-w-md rounded-2xl border border-gray-700/50 bg-gray-950 p-8 shadow-[0_20px_50px_rgba(0,0,0,0.5)] transform transition-all duration-300 scale-95 opacity-0';
+        panel.className = 'ts-modal-panel-contained my-auto overflow-y-auto w-full max-w-md rounded-2xl border border-gray-700/50 bg-gray-950 p-8 shadow-[0_20px_50px_rgba(0,0,0,0.5)] transform transition-all duration-300 scale-95 opacity-0';
 
         // Modal Content
         const title = document.createElement('h3');
@@ -3111,8 +3113,10 @@ async function confirmAnnouncementChanges(nodeType, conflicts, diagnostics) {
         };
 
         const title = document.createElement('h3');
+        title.id = 'announcement-confirmation-modal-title';
         title.className = 'text-xl font-bold text-white mb-4';
         title.textContent = 'Announcement conflict detected';
+        overlay.setAttribute('aria-labelledby', title.id);
 
         const body = document.createElement('p');
         body.className = 'text-sm text-gray-300 leading-relaxed mb-4';
@@ -3184,18 +3188,35 @@ async function confirmAnnouncementChanges(nodeType, conflicts, diagnostics) {
     });
 }
 
-function createModalOverlay(id) {
+function createModalCloseButton(label, onClose) {
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', label);
+    closeBtn.className = 'shrink-0 text-gray-400 hover:text-white p-1.5 rounded-lg hover:bg-gray-800 transition cursor-pointer';
+    closeBtn.innerHTML = '<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>';
+    closeBtn.addEventListener('click', onClose);
+    return closeBtn;
+}
+
+function createModalOverlay(id, options = {}) {
     const existingModal = document.getElementById(id);
     if (existingModal) {
         existingModal.remove();
     }
 
+    const { scrollableBody = false } = options;
+
     const overlay = document.createElement('div');
     overlay.id = id;
-    overlay.className = 'fixed inset-0 z-[100] w-screen h-screen flex items-center justify-center bg-black/85 p-4 backdrop-blur-md transition-opacity duration-300';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.className = 'fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto bg-black/85 p-4 backdrop-blur-md transition-opacity duration-300 ts-modal-overlay';
 
     const panel = document.createElement('div');
-    panel.className = 'w-full max-w-lg rounded-2xl border border-gray-700/50 bg-gray-950 p-6 shadow-[0_20px_50px_rgba(0,0,0,0.5)] transform transition-all duration-300 scale-95 opacity-0 text-left';
+    const panelScrollClasses = scrollableBody
+        ? 'ts-modal-panel my-auto flex flex-col overflow-hidden'
+        : 'ts-modal-panel my-auto overflow-y-auto';
+    panel.className = `${panelScrollClasses} w-full max-w-lg rounded-2xl border border-gray-700/50 bg-gray-950 p-6 shadow-[0_20px_50px_rgba(0,0,0,0.5)] transform transition-all duration-300 scale-95 opacity-0 text-left`;
 
     const OVERLAY_TRANSITION_MS = 300;
     const closeModal = () => {
@@ -3254,11 +3275,24 @@ async function confirmManualConfigureReconcile(nodeType) {
 }
 
 function showManualConfigModal(nodeType, path, lines, cleanupLines = [], gossipCommand = '', historicalWarning = '', requiresConfirmation = true, diagnostics = [], gossipCommands = []) {
-    const { overlay, panel, closeModal, mountAndAnimate } = createModalOverlay('manual-config-modal');
+    const { overlay, panel, closeModal, mountAndAnimate } = createModalOverlay('manual-config-modal', { scrollableBody: true });
+
+    const header = document.createElement('div');
+    header.setAttribute('data-modal-header', 'true');
+    header.className = 'shrink-0 flex items-start justify-between gap-3 border-b border-gray-800 pb-4 mb-4';
 
     const title = document.createElement('h3');
-    title.className = 'text-xl font-bold text-white flex items-center gap-3 mb-4';
+    title.id = 'manual-config-modal-title';
+    title.className = 'text-xl font-bold text-white flex items-center gap-3';
     title.innerHTML = `<span class="text-tsyellow">⚠️</span> Manual Setup Required (Secure Mode)`;
+    overlay.setAttribute('aria-labelledby', title.id);
+
+    const closeBtn = createModalCloseButton('Close Manual Setup Modal', closeModal);
+    header.append(title, closeBtn);
+
+    const body = document.createElement('div');
+    body.setAttribute('data-modal-body', 'true');
+    body.className = 'ts-modal-body flex-1 min-h-0 overflow-y-auto pr-1';
 
     const desc = document.createElement('p');
     desc.className = 'text-sm text-gray-400 mb-6 leading-relaxed';
@@ -3382,7 +3416,7 @@ function showManualConfigModal(nodeType, path, lines, cleanupLines = [], gossipC
     instructionsHeader.textContent = 'Instructions:';
 
     const ol = document.createElement('ol');
-    ol.className = 'list-decimal pl-5 space-y-2 text-sm text-gray-300 mb-8 leading-relaxed';
+    ol.className = 'list-decimal pl-5 space-y-2 text-sm text-gray-300 mb-2 leading-relaxed';
     if (nodeType && nodeType.toLowerCase() === "lnd") {
         ol.innerHTML = `
             <li>Open the Umbrel <b>Files</b> app (or use SSH).</li>
@@ -3404,6 +3438,10 @@ function showManualConfigModal(nodeType, path, lines, cleanupLines = [], gossipC
         `;
     }
 
+    const footer = document.createElement('div');
+    footer.setAttribute('data-modal-footer', 'true');
+    footer.className = 'shrink-0 border-t border-gray-800 pt-4 mt-4';
+
     const doneBtn = document.createElement('button');
     doneBtn.type = 'button';
     doneBtn.className = 'w-full rounded-xl bg-gradient-to-r from-tsgreen to-green-500 px-6 py-3.5 text-base font-bold text-black hover:from-green-400 hover:to-green-300 transition-all shadow-lg hover:shadow-tsgreen/20 cursor-pointer';
@@ -3415,7 +3453,9 @@ function showManualConfigModal(nodeType, path, lines, cleanupLines = [], gossipC
         }
     });
 
-    panel.append(title, desc, pathLabel, pathValContainer, linesLabel, pre, copyLinesBtn, privacyBox, instructionsHeader, ol, doneBtn);
+    body.append(desc, pathLabel, pathValContainer, linesLabel, pre, copyLinesBtn, privacyBox, instructionsHeader, ol);
+    footer.append(doneBtn);
+    panel.append(header, body, footer);
     mountAndAnimate();
 }
 
@@ -3440,11 +3480,29 @@ async function confirmManualRestoreDecommission() {
 }
 
 function showManualRestoreModal(targets, requiresConfirmation = false) {
-    const { overlay, panel, closeModal, mountAndAnimate } = createModalOverlay('manual-restore-modal');
+    const { overlay, panel, closeModal, mountAndAnimate } = createModalOverlay('manual-restore-modal', { scrollableBody: true });
+
+    const cancelManualRestore = () => {
+        setActionMessage('restore-node-msg', 'Manual restore pending; fail-closed network guards remain active.', 'info');
+        closeModal();
+    };
+
+    const header = document.createElement('div');
+    header.setAttribute('data-modal-header', 'true');
+    header.className = 'shrink-0 flex items-start justify-between gap-3 border-b border-gray-800 pb-4 mb-4';
 
     const title = document.createElement('h3');
-    title.className = 'text-xl font-bold text-white flex items-center gap-3 mb-4';
+    title.id = 'manual-restore-modal-title';
+    title.className = 'text-xl font-bold text-white flex items-center gap-3';
     title.innerHTML = `<span class="text-tsyellow">⚠️</span> Manual Restore Required (Secure Mode)`;
+    overlay.setAttribute('aria-labelledby', title.id);
+
+    const closeBtn = createModalCloseButton('Close Manual Restore Modal', cancelManualRestore);
+    header.append(title, closeBtn);
+
+    const body = document.createElement('div');
+    body.setAttribute('data-modal-body', 'true');
+    body.className = 'ts-modal-body flex-1 min-h-0 overflow-y-auto pr-1';
 
     const desc = document.createElement('p');
     desc.className = 'text-sm text-gray-400 mb-6 leading-relaxed';
@@ -3509,7 +3567,7 @@ function showManualRestoreModal(targets, requiresConfirmation = false) {
     instructionsHeader.textContent = 'Instructions:';
 
     const ol = document.createElement('ol');
-    ol.className = 'list-decimal pl-5 space-y-2 text-sm text-gray-300 mb-8 leading-relaxed';
+    ol.className = 'list-decimal pl-5 space-y-2 text-sm text-gray-300 mb-2 leading-relaxed';
     const hasLnd = targets.some(t => t.node_type === 'lnd');
     const hasCln = targets.some(t => t.node_type === 'cln');
     const restartApps = [];
@@ -3524,6 +3582,10 @@ function showManualRestoreModal(targets, requiresConfirmation = false) {
         <li>Click <b>Done</b> below only after your node has been restored and restarted to remove the TunnelSats fail-closed network guards.</li>
     `;
 
+    const footer = document.createElement('div');
+    footer.setAttribute('data-modal-footer', 'true');
+    footer.className = 'shrink-0 border-t border-gray-800 pt-4 mt-4';
+
     const actionsRow = document.createElement('div');
     actionsRow.className = 'flex items-center gap-3';
 
@@ -3531,10 +3593,7 @@ function showManualRestoreModal(targets, requiresConfirmation = false) {
     cancelBtn.type = 'button';
     cancelBtn.className = 'w-1/3 rounded-xl border border-gray-700 bg-gray-900/70 px-4 py-3.5 text-sm font-semibold text-gray-300 hover:bg-gray-800 transition-all cursor-pointer';
     cancelBtn.textContent = 'Cancel';
-    cancelBtn.addEventListener('click', () => {
-        setActionMessage('restore-node-msg', 'Manual restore pending; fail-closed network guards remain active.', 'info');
-        closeModal();
-    });
+    cancelBtn.addEventListener('click', cancelManualRestore);
 
     const doneBtn = document.createElement('button');
     doneBtn.type = 'button';
@@ -3548,7 +3607,9 @@ function showManualRestoreModal(targets, requiresConfirmation = false) {
     });
 
     actionsRow.append(cancelBtn, doneBtn);
-    panel.append(title, desc, container, instructionsHeader, ol, actionsRow);
+    body.append(desc, container, instructionsHeader, ol);
+    footer.append(actionsRow);
+    panel.append(header, body, footer);
     mountAndAnimate();
 }
 
@@ -3722,10 +3783,12 @@ function confirmOverwriteImport() {
 
         const overlay = document.createElement('div');
         overlay.id = 'import-overwrite-modal';
-        overlay.className = 'absolute inset-0 z-50 flex items-center justify-center bg-black/70 px-4';
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.className = 'absolute inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/70 px-4 py-4 ts-modal-overlay';
 
         const panel = document.createElement('div');
-        panel.className = 'w-full max-w-md rounded-xl border border-gray-700 bg-gray-900 p-6 shadow-2xl';
+        panel.className = 'ts-modal-panel-contained my-auto overflow-y-auto w-full max-w-md rounded-xl border border-gray-700 bg-gray-900 p-6 shadow-2xl';
 
         const title = document.createElement('h3');
         title.className = 'text-lg font-bold text-white';
@@ -3782,10 +3845,12 @@ function confirmExpiredImport(meta) {
 
         const overlay = document.createElement('div');
         overlay.id = 'import-expired-modal';
-        overlay.className = 'absolute inset-0 z-50 flex items-center justify-center bg-black/70 px-4';
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.className = 'absolute inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/70 px-4 py-4 ts-modal-overlay';
 
         const panel = document.createElement('div');
-        panel.className = 'w-full max-w-lg rounded-xl border border-red-900/50 bg-gray-900 p-6 shadow-2xl';
+        panel.className = 'ts-modal-panel-contained my-auto overflow-y-auto w-full max-w-lg rounded-xl border border-red-900/50 bg-gray-900 p-6 shadow-2xl';
 
         const title = document.createElement('div');
         title.className = 'flex items-center gap-3 text-red-500 mb-4';

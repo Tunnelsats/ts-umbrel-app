@@ -414,3 +414,25 @@ body {
     font-weight: 600;
     cursor: pointer;
 }
+
+/* --- Viewport-bounded scrollable modals (#209) --- */
+.ts-modal-overlay {
+    overscroll-behavior: contain;
+}
+
+.ts-modal-panel {
+    max-height: calc(100vh - 2rem);
+    max-height: calc(100dvh - 2rem);
+    overscroll-behavior: contain;
+}
+
+.ts-modal-panel-contained {
+    max-height: calc(100% - 2rem);
+    overscroll-behavior: contain;
+}
+
+.ts-modal-body {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}

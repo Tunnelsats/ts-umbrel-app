@@ -3242,3 +3242,197 @@ describe('Post-decommission status handling & RPC bypass FAQ (#205)', () => {
         expect(tocLink.textContent).not.toContain('\u2014');
     });
 });
+
+describe('Scrollable Viewport-Bounded Modals (#209)', () => {
+    beforeEach(() => {
+        global.fetch = jest.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }));
+        setupDOM();
+        evalScript();
+    });
+
+    test('manual-config-modal caps height to viewport with pinned header/close, scrollable body, and pinned Done footer', async () => {
+        window.showManualConfigModal(
+            'lnd',
+            '/home/umbrel/umbrel/app-data/lightning/data/lnd/lnd.conf',
+            ['externalhosts=ch1.tunnelsats.com:24556', 'nat=false'],
+            ['externalip=', 'nat=true', 'nat=1'],
+            'sudo docker exec lightning_lnd_1 lncli peers updatenodeannouncement --address_remove=<your-old-ip>:9735',
+            'Withdrawing an address updates live Lightning gossip, but historical collectors may retain earlier snapshots.',
+            true
+        );
+
+        const overlay = document.getElementById('manual-config-modal');
+        expect(overlay).not.toBeNull();
+        expect(overlay.getAttribute('role')).toBe('dialog');
+        expect(overlay.getAttribute('aria-modal')).toBe('true');
+        expect(overlay.getAttribute('aria-labelledby')).toBe('manual-config-modal-title');
+        expect(overlay.className).toContain('overflow-y-auto');
+        expect(overlay.className).toContain('ts-modal-overlay');
+        expect(overlay.className).not.toContain('w-screen');
+        expect(overlay.className).not.toContain('h-screen');
+
+        const panel = overlay.firstElementChild;
+        expect(panel.className).toContain('ts-modal-panel');
+        expect(panel.className).toContain('flex');
+        expect(panel.className).toContain('flex-col');
+        expect(panel.className).toContain('overflow-hidden');
+
+        const header = panel.querySelector('[data-modal-header]');
+        const body = panel.querySelector('[data-modal-body]');
+        const footer = panel.querySelector('[data-modal-footer]');
+        expect(header).not.toBeNull();
+        expect(body).not.toBeNull();
+        expect(footer).not.toBeNull();
+
+        expect(header.className).toContain('shrink-0');
+        expect(header.querySelector('#manual-config-modal-title')).not.toBeNull();
+        const closeBtn = header.querySelector('button[aria-label]');
+        expect(closeBtn).not.toBeNull();
+        expect(closeBtn.getAttribute('aria-label').toLowerCase()).toContain('close');
+
+        expect(body.className).toContain('ts-modal-body');
+        expect(body.className).toContain('overflow-y-auto');
+        expect(body.className).toContain('min-h-0');
+        expect(body.className).toContain('flex-1');
+        expect(body.textContent).toContain('Required privacy cleanup');
+        expect(body.querySelector('ol')).not.toBeNull();
+
+        expect(footer.className).toContain('shrink-0');
+        const doneBtn = Array.from(footer.querySelectorAll('button')).find(b => b.textContent === 'Done');
+        expect(doneBtn).toBeTruthy();
+        expect(body.contains(doneBtn)).toBe(false);
+
+        closeBtn.click();
+        await new Promise(resolve => setTimeout(resolve, 350));
+        expect(document.getElementById('manual-config-modal')).toBeNull();
+    });
+
+    test('manual-restore-modal caps height to viewport with pinned header/close, scrollable body, and pinned Cancel/Done footer', async () => {
+        window.showManualRestoreModal([
+            {
+                node_type: 'lnd',
+                config_path: '/home/umbrel/umbrel/app-data/lightning/data/lnd/lnd.conf',
+                config_lines: ['externalhosts=', 'nat=false'],
+                restore_notes: ['Only re-enable old settings you want to publish.']
+            },
+            {
+                node_type: 'cln',
+                config_path: '/home/umbrel/umbrel/app-data/core-lightning/data/lightningd/config',
+                config_lines: ['bind-addr=', 'announce-addr='],
+                restore_notes: ['Verify announcements after restart.']
+            }
+        ], true);
+
+        const overlay = document.getElementById('manual-restore-modal');
+        expect(overlay).not.toBeNull();
+        expect(overlay.getAttribute('role')).toBe('dialog');
+        expect(overlay.getAttribute('aria-modal')).toBe('true');
+        expect(overlay.getAttribute('aria-labelledby')).toBe('manual-restore-modal-title');
+        expect(overlay.className).toContain('overflow-y-auto');
+        expect(overlay.className).toContain('ts-modal-overlay');
+
+        const panel = overlay.firstElementChild;
+        expect(panel.className).toContain('ts-modal-panel');
+        expect(panel.className).toContain('flex');
+        expect(panel.className).toContain('flex-col');
+        expect(panel.className).toContain('overflow-hidden');
+
+        const header = panel.querySelector('[data-modal-header]');
+        const body = panel.querySelector('[data-modal-body]');
+        const footer = panel.querySelector('[data-modal-footer]');
+        expect(header).not.toBeNull();
+        expect(body).not.toBeNull();
+        expect(footer).not.toBeNull();
+
+        expect(body.className).toContain('ts-modal-body');
+        expect(body.className).toContain('overflow-y-auto');
+        expect(body.className).toContain('min-h-0');
+        expect(body.textContent).toContain('LND Node');
+        expect(body.textContent).toContain('CLN Node');
+
+        const cancelBtn = Array.from(footer.querySelectorAll('button')).find(b => b.textContent === 'Cancel');
+        const doneBtn = Array.from(footer.querySelectorAll('button')).find(b => b.textContent === 'Done');
+        expect(cancelBtn).toBeTruthy();
+        expect(doneBtn).toBeTruthy();
+        expect(body.contains(doneBtn)).toBe(false);
+
+        const closeBtn = header.querySelector('button[aria-label]');
+        expect(closeBtn).not.toBeNull();
+        closeBtn.click();
+        await new Promise(resolve => setTimeout(resolve, 350));
+        expect(document.getElementById('manual-restore-modal')).toBeNull();
+        expect(document.getElementById('restore-node-msg').textContent).toContain('Manual restore pending');
+    });
+
+    test('announcement-confirmation-modal, static dialogs, and shell-scoped modals enforce height caps and scrolling', async () => {
+        // 1. Announcement confirmation modal (uses createModalOverlay directly)
+        const annPromise = window.confirmAnnouncementChanges('lnd', ['externalip=1.2.3.4'], []);
+        const annOverlay = document.getElementById('announcement-confirmation-modal');
+        expect(annOverlay).not.toBeNull();
+        expect(annOverlay.getAttribute('role')).toBe('dialog');
+        expect(annOverlay.getAttribute('aria-modal')).toBe('true');
+        expect(annOverlay.className).toContain('overflow-y-auto');
+        expect(annOverlay.className).toContain('ts-modal-overlay');
+        expect(annOverlay.firstElementChild.className).toContain('ts-modal-panel');
+        expect(annOverlay.firstElementChild.className).toContain('overflow-y-auto');
+        Array.from(annOverlay.querySelectorAll('button')).find(b => b.textContent === 'Cancel').click();
+        await annPromise;
+
+        // 2. Static HTML NWC & Reset modals
+        const nwcModal = document.getElementById('nwc-modal');
+        expect(nwcModal.className).toContain('overflow-y-auto');
+        expect(nwcModal.className).toContain('ts-modal-overlay');
+        const nwcPanel = nwcModal.firstElementChild;
+        expect(nwcPanel.className).toContain('ts-modal-panel');
+        expect(nwcPanel.className).toContain('flex');
+        expect(nwcPanel.className).toContain('flex-col');
+        expect(nwcPanel.className).toContain('overflow-hidden');
+        const nwcBody = nwcPanel.querySelector('[data-modal-body]');
+        expect(nwcBody).not.toBeNull();
+        expect(nwcBody.className).toContain('ts-modal-body');
+        expect(nwcBody.className).toContain('overflow-y-auto');
+
+        const resetModal = document.getElementById('reset-confirm-modal');
+        expect(resetModal.className).toContain('overflow-y-auto');
+        expect(resetModal.className).toContain('ts-modal-overlay');
+        expect(resetModal.firstElementChild.className).toContain('ts-modal-panel');
+        expect(resetModal.firstElementChild.className).toContain('overflow-y-auto');
+
+        // 3. Shell-scoped confirmation modals
+        const restartPromise = window.confirmRestartModal('cln');
+        const restartOverlay = document.getElementById('restart-confirmation-modal');
+        expect(restartOverlay.className).toContain('overflow-y-auto');
+        expect(restartOverlay.className).toContain('ts-modal-overlay');
+        expect(restartOverlay.firstElementChild.className).toContain('ts-modal-panel-contained');
+        expect(restartOverlay.firstElementChild.className).toContain('overflow-y-auto');
+        Array.from(restartOverlay.querySelectorAll('button')).find(b => b.textContent === 'No, Cancel').click();
+        await restartPromise;
+
+        const overwritePromise = window.confirmOverwriteImport();
+        const overwriteOverlay = document.getElementById('import-overwrite-modal');
+        expect(overwriteOverlay.className).toContain('overflow-y-auto');
+        expect(overwriteOverlay.className).toContain('ts-modal-overlay');
+        expect(overwriteOverlay.firstElementChild.className).toContain('ts-modal-panel-contained');
+        expect(overwriteOverlay.firstElementChild.className).toContain('overflow-y-auto');
+        Array.from(overwriteOverlay.querySelectorAll('button')).find(b => b.textContent === 'Cancel').click();
+        await overwritePromise;
+
+        const expiredPromise = window.confirmExpiredImport({ serverDomain: 'de1.tunnelsats.com', expiresAt: '2026-01-01', wgPublicKey: 'abc' });
+        const expiredOverlay = document.getElementById('import-expired-modal');
+        expect(expiredOverlay.className).toContain('overflow-y-auto');
+        expect(expiredOverlay.className).toContain('ts-modal-overlay');
+        expect(expiredOverlay.firstElementChild.className).toContain('ts-modal-panel-contained');
+        expect(expiredOverlay.firstElementChild.className).toContain('overflow-y-auto');
+        Array.from(expiredOverlay.querySelectorAll('button')).find(b => b.textContent === 'Abort').click();
+        await expiredPromise;
+    });
+
+    test('main.css defines dynamic viewport height caps with vh fallback and overscroll containment for modals', () => {
+        const css = fs.readFileSync(path.join(__dirname, '../css/main.css'), 'utf8');
+        expect(css).toMatch(/\.ts-modal-overlay\s*\{[^}]*overscroll-behavior:\s*contain/s);
+        expect(css).toMatch(/\.ts-modal-panel\s*\{[^}]*max-height:\s*calc\(100vh\s*-\s*2rem\)[^}]*max-height:\s*calc\(100dvh\s*-\s*2rem\)/s);
+        expect(css).toMatch(/\.ts-modal-panel\s*\{[^}]*overscroll-behavior:\s*contain/s);
+        expect(css).toMatch(/\.ts-modal-panel-contained\s*\{[^}]*max-height:\s*calc\(100%\s*-\s*2rem\)/s);
+        expect(css).toMatch(/\.ts-modal-body\s*\{[^}]*min-height:\s*0[^}]*overflow-y:\s*auto[^}]*overscroll-behavior:\s*contain/s);
+    });
+});
