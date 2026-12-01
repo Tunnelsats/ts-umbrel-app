@@ -1525,9 +1525,9 @@ RPC_BYPASS_PORTS=none              # disable bypass</code>
 
     <!-- NWC Auto-Renew Modal (v3.5.0) -->
     <div id="nwc-modal" role="dialog" aria-modal="true" aria-labelledby="nwc-modal-title"
-        class="fixed inset-0 z-[150] hidden flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-        <div class="bg-gray-900 border border-gray-700 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-5 relative">
-            <div class="flex items-center justify-between border-b border-gray-800 pb-3">
+        class="fixed inset-0 z-[150] hidden flex items-center justify-center overflow-y-auto bg-black/75 backdrop-blur-sm p-4 ts-modal-overlay">
+        <div class="ts-modal-panel my-auto flex flex-col overflow-hidden bg-gray-900 border border-gray-700 rounded-2xl max-w-lg w-full p-6 shadow-2xl relative">
+            <div class="shrink-0 flex items-center justify-between border-b border-gray-800 pb-3">
                 <div>
                     <h3 id="nwc-modal-title" class="text-lg font-bold text-white">NWC Auto-Renewal Setup</h3>
                     <p class="text-xs text-gray-400 mt-0.5">Connect a Nostr Wallet Connect URI for automatic renewals within 7 days before expiry.</p>
@@ -1540,7 +1540,7 @@ RPC_BYPASS_PORTS=none              # disable bypass</code>
                 </button>
             </div>
 
-            <div class="space-y-4">
+            <div data-modal-body="true" class="ts-modal-body flex-1 min-h-0 overflow-y-auto pr-1 py-4 space-y-4">
                 <div>
                     <label for="nwc-uri-input" class="block text-xs font-semibold text-gray-300 mb-1.5">NWC Connection URI</label>
                     <div class="flex items-center gap-2">
@@ -1601,7 +1601,7 @@ RPC_BYPASS_PORTS=none              # disable bypass</code>
                 <p id="nwc-modal-feedback" class="text-xs font-semibold hidden" aria-live="polite"></p>
             </div>
 
-            <div class="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-gray-800">
+            <div class="shrink-0 flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-gray-800">
                 <button id="btn-nwc-disconnect" type="button"
                     class="hidden bg-red-950/50 hover:bg-red-900/60 border border-red-700/60 text-red-200 font-bold text-xs px-4 py-2.5 rounded-xl transition mr-auto">
                     Disconnect Wallet
@@ -1616,8 +1616,8 @@ RPC_BYPASS_PORTS=none              # disable bypass</code>
 
     <!-- Early Bandwidth Reset Confirmation Modal (v3.5.0) -->
     <div id="reset-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="reset-confirm-title"
-        class="fixed inset-0 z-[150] hidden flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-        <div class="bg-gray-900 border border-gray-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+        class="fixed inset-0 z-[150] hidden flex items-center justify-center overflow-y-auto bg-black/75 backdrop-blur-sm p-4 ts-modal-overlay">
+        <div class="ts-modal-panel my-auto overflow-y-auto bg-gray-900 border border-gray-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
             <h3 id="reset-confirm-title" class="text-base font-bold text-white">Reset Monthly Bandwidth Early?</h3>
             <p id="reset-confirm-text" class="text-xs text-gray-300 leading-relaxed">
                 Your monthly bandwidth usage is currently below 70%. Paid resets cost $1 and reset your current cycle counter to 0 GB immediately.
