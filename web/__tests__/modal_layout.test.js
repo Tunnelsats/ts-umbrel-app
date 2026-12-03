@@ -132,7 +132,10 @@ describe('Rendered Modal Viewport & Scroll Layout (#209)', () => {
                 `--remote-debugging-port=${cdpPort}`,
                 `http://127.0.0.1:${port}/`,
             ],
-            { stdio: ['ignore', 'ignore', 'pipe'] }
+            {
+                stdio: ['ignore', 'ignore', 'pipe'],
+                detached: process.platform !== 'win32',
+            }
         );
 
         let stderrBuf = '';
@@ -386,7 +389,13 @@ describe('Rendered Modal Viewport & Scroll Layout (#209)', () => {
             if (chrome.stderr) {
                 chrome.stderr.destroy();
             }
-            try { chrome.kill('SIGKILL'); } catch {}
+            const killChromeTree = () => {
+                if (chrome.pid && process.platform !== 'win32') {
+                    try { process.kill(-chrome.pid, 'SIGKILL'); } catch {}
+                }
+                try { chrome.kill('SIGKILL'); } catch {}
+            };
+            killChromeTree();
             if (chrome.exitCode === null && chrome.signalCode === null) {
                 await new Promise((resolve) => {
                     const exitTimer = setTimeout(resolve, 2000);
@@ -396,11 +405,23 @@ describe('Rendered Modal Viewport & Scroll Layout (#209)', () => {
                     });
                 });
             }
+            killChromeTree();
             if (typeof server.closeAllConnections === 'function') {
                 server.closeAllConnections();
             }
             server.close();
-            fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+            for (let attempt = 0; attempt < 10; attempt += 1) {
+                try {
+                    fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+                    break;
+                } catch (err) {
+                    if (attempt === 9 || (err && err.code !== 'ENOTEMPTY' && err.code !== 'EBUSY')) {
+                        throw err;
+                    }
+                    killChromeTree();
+                    await new Promise((resolve) => setTimeout(resolve, 100));
+                }
+            }
         }
     }, 45000);
 });
