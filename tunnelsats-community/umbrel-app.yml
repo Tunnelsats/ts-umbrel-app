@@ -2,7 +2,7 @@ manifestVersion: 1.1
 id: tunnelsats-community
 category: bitcoin
 name: TunnelSats (Community)
-version: "3.6.4"
+version: "3.6.5"
 tagline: Run your Lightning node on clearnet without exposing your home IP
 description: >-
   ⚠️ TunnelSats is a paid service. You buy and renew a subscription with Lightning inside the app. On the Community App Store, TunnelSats can configure your Lightning Node or Core Lightning automatically (or show manual steps if you enable Secure Mode).
@@ -28,7 +28,7 @@ description: >-
   - Choose from exit servers around the world
 
   - Home screen widgets for tunnel status, data used and days left
-releaseNotes: "Exempt Lightning REST/gRPC/WebSocket source ports (LND 8080/10009, CLN 2106/2107/2110) via native ip rule with .env RPC_BYPASS_PORTS override so Zeus and remote wallets work over local LAN and Tailscale, harden inbound WireGuard FORWARD rules, and clear target_switch_pending when decommissioned."
+releaseNotes: "Fix Core Lightning (CLN v26.06+) setup and diagnostics by replacing removed ip-discovery with announce-addr-discovered=false and retiring legacy ip-discovery lines, restrict CLN container lookups strictly to lightningd (excluding app/proxy/tor sidecars), fall back to Umbrel CLN's default port 9735 in Secure Mode when port 9736 is not bound, and make Secure Mode and dashboard modals viewport-bounded and scrollable on laptop and mobile screens."
 developer: TunnelSats Team
 website: https://tunnelsats.com
 dependencies: []
