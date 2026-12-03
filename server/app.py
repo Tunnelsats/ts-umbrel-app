@@ -1027,10 +1027,15 @@ def _config_bool(value: str) -> Optional[bool]:
     return None
 
 
+CLN_DISCOVERY_KEY = "announce-addr-discovered"
+CLN_LEGACY_DISCOVERY_KEY = "ip-discovery"
+CLN_DISCOVERY_DISABLED = f"{CLN_DISCOVERY_KEY}=false"
+
+
 def _node_announcement_keys(node_type: str) -> Tuple[str, ...]:
     if node_type == "lnd":
         return ("externalip", "externalhosts", "nat")
-    return ("announce-addr", "ip-discovery", "bind-addr", "always-use-proxy")
+    return ("announce-addr", CLN_DISCOVERY_KEY, CLN_LEGACY_DISCOVERY_KEY, "bind-addr", "always-use-proxy")
 
 
 def audit_node_announcement_config(
@@ -1079,7 +1084,9 @@ def audit_node_announcement_config(
             is_conflict = (
                 key == "announce-addr"
                 and not (_is_onion_address(value) or _is_expected_tunnelsats_address(value, dns, port))
-            ) or (key == "ip-discovery" and _config_bool(value) is True)
+            ) or (
+                key == CLN_DISCOVERY_KEY and _config_bool(value) is True
+            ) or key == CLN_LEGACY_DISCOVERY_KEY
         if is_conflict:
             conflicts.append(f"{key}={value}")
             conflict_entries.append(entry)
@@ -1768,7 +1775,10 @@ def build_config_announcement_diagnostics(
         fields: Dict[str, Any] = dict(
             common, setting=key, value=value, line=entry.get("line"), line_number=line_number
         )
-        if key in ("nat", "ip-discovery"):
+        if key == CLN_LEGACY_DISCOVERY_KEY:
+            diagnostics.append(_announcement_diagnostic(node_type, "obsolete-discovery", "config_file", **fields))
+            continue
+        if key in ("nat", CLN_DISCOVERY_KEY):
             diagnostics.append(_announcement_diagnostic(node_type, "auto-discovery", "config_file", **fields))
             continue
         kind, address, port_defaulted = classify_announced_address(value, dns, port, matcher)
@@ -1996,8 +2006,8 @@ def apply_node_announcement_protection(
             elif key == "announce-addr" and retain_tor and _is_onion_address(value):
                 keep = True
                 mark_kept = False
-            elif key == "ip-discovery" and _config_bool(value) is False:
-                keep = "ip-discovery" not in kept
+            elif key == CLN_DISCOVERY_KEY and line.rstrip() == CLN_DISCOVERY_DISABLED:
+                keep = CLN_DISCOVERY_KEY not in kept
             elif key == "bind-addr" and value == "0.0.0.0:9736":
                 keep = "bind-addr" not in kept
             elif key == "always-use-proxy" and value.lower() == "false":
@@ -2021,8 +2031,8 @@ def apply_node_announcement_protection(
     else:
         if "announce-addr" not in kept:
             desired.append(f"announce-addr={expected}")
-        if "ip-discovery" not in kept:
-            desired.append("ip-discovery=false")
+        if CLN_DISCOVERY_KEY not in kept:
+            desired.append(CLN_DISCOVERY_DISABLED)
         if "bind-addr" not in kept:
             desired.append("bind-addr=0.0.0.0:9736")
         if "always-use-proxy" not in kept:
@@ -2044,7 +2054,7 @@ def restore_node_announcement_config(
     dns: str,
     port: int,
 ) -> Tuple[bool, bool]:
-    """Remove managed values and reactivate exactly the settings captured before setup."""
+    """Remove managed values and reactivate supported settings captured before setup."""
     if not os.path.exists(path):
         return False, False
     try:
@@ -2056,6 +2066,10 @@ def restore_node_announcement_config(
 
     expected_counts: Dict[str, int] = {}
     for saved_line in backup_lines:
+        if node_type == "cln":
+            entries = _parse_active_config_entries([saved_line])
+            if entries and entries[0]["key"] == CLN_LEGACY_DISCOVERY_KEY:
+                continue
         expected_counts[saved_line] = expected_counts.get(saved_line, 0) + 1
     restored_counts: Dict[str, int] = {}
     expected_endpoint = f"{dns}:{port}"
@@ -2095,7 +2109,9 @@ def restore_node_announcement_config(
                 entry["key"] == "announce-addr"
                 and entry["value"].lower() == expected_endpoint.lower()
             ) or (
-                entry["key"] == "ip-discovery" and _config_bool(entry["value"]) is False
+                entry["key"] == CLN_DISCOVERY_KEY and _config_bool(entry["value"]) is False
+            ) or (
+                entry["key"] == CLN_LEGACY_DISCOVERY_KEY
             ) or (
                 entry["key"] == "bind-addr" and entry["value"] == "0.0.0.0:9736"
             ) or (
@@ -6289,10 +6305,14 @@ def configure_node():
             config_lines = [
                 "bind-addr=0.0.0.0:9736",
                 f"announce-addr={dns}:{port}",
-                "ip-discovery=false",
+                CLN_DISCOVERY_DISABLED,
                 "always-use-proxy=false",
             ]
-            cleanup_lines = ["announce-addr=<non-TunnelSats-address>", "ip-discovery=true"]
+            cleanup_lines = [
+                "announce-addr=<non-TunnelSats-address>",
+                f"{CLN_DISCOVERY_KEY}=true",
+                f"{CLN_LEGACY_DISCOVERY_KEY}=",
+            ]
             gossip_command = ""
 
         return jsonify({
@@ -6483,11 +6503,11 @@ def restore_node():
                 "config_lines": [
                     "bind-addr=",
                     "announce-addr=",
-                    "ip-discovery=false",
+                    CLN_DISCOVERY_DISABLED,
                     "always-use-proxy=",
                 ],
                 "restore_notes": [
-                    "Only re-enable old announce-addr or ip-discovery settings you deliberately want to publish."
+                    f"Only re-enable old announce-addr or {CLN_DISCOVERY_KEY} settings you deliberately want to publish."
                 ],
             })
         if not confirmed:
@@ -6601,7 +6621,7 @@ def restore_node():
     if cln_backup is None:
         cln_processed, cln_changed = comment_out_config_lines(
             cln_container_config,
-            ("bind-addr=", "announce-addr=", "always-use-proxy="),
+            ("bind-addr=", "announce-addr=", "always-use-proxy=", f"{CLN_LEGACY_DISCOVERY_KEY}="),
         )
     else:
         cln_processed, cln_changed = restore_node_announcement_config(

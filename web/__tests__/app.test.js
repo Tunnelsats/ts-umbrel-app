@@ -2830,6 +2830,30 @@ describe('Issue #170: actionable status diagnostics', () => {
         expect(message).not.toContain('missing expected announcement');
     });
 
+    test('Core Lightning config guidance replaces the obsolete discovery setting', async () => {
+        mockStatus(blockedStatus({
+            secure_mode: true,
+            target_impl: 'cln',
+            lnd_detected: false,
+            cln_detected: true,
+            cln_routing_active: true,
+            last_error_code: 'announcement_conflict',
+            announcement_diagnostics: [
+                diag({
+                    impl: 'cln', kind: 'obsolete-discovery', setting: 'ip-discovery',
+                    line: 'ip-discovery=false', line_number: 4,
+                    expected_line: `announce-addr=${EXPECTED}`
+                })
+            ]
+        }));
+        await window.fetchStatus();
+
+        const card = document.querySelector('.ts-diag-card');
+        expect(card.textContent).toContain('Obsolete Core Lightning setting');
+        expect(card.textContent).toContain('Comment out line 4');
+        expect(card.textContent).toContain('announce-addr-discovered=false');
+    });
+
     test('Core Lightning live guidance asks for a restart instead of promising automatic changes', async () => {
         const clnExpectedLine = `announce-addr=${EXPECTED}`;
         mockStatus(blockedStatus({

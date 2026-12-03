@@ -195,7 +195,8 @@ do not need SSH.
 | TunnelSats server, wrong port | The address is your TunnelSats server, but on another port. Example: `externalip=178.156.167.202` announces `178.156.167.202:9735`. `9735` is the Lightning default (used when no port is set), not your forwarded **VPN External Port**. | Use `externalhosts=<server>:<forwarded-port>`. |
 | TunnelSats address pinned by IP | Right server and port, but set as a fixed address (for example `externalip=`). | Use the hostname form `externalhosts=<server>:<port>`. |
 | Old TunnelSats endpoint | An endpoint from a previous subscription or server. | Replace it with your current endpoint. |
-| Automatic IP discovery enabled | `nat=true` (LND) or `ip-discovery=true` (Core Lightning) announces your public home IP automatically. | Set it to `false`. |
+| Automatic IP discovery enabled | `nat=true` (LND) or `announce-addr-discovered=true` (Core Lightning) announces your public home IP automatically. | Set it to `false`. |
+| Obsolete Core Lightning setting | An active `ip-discovery=` line can prevent Core Lightning from starting. | Comment it out and set `announce-addr-discovered=false`. |
 | TunnelSats endpoint not announced | The TunnelSats line is missing. | Add the line shown on the dashboard. |
 | Node config file not readable / Waiting for your Lightning node | TunnelSats cannot check yet. | Make sure the Lightning app is installed, running, synced and unlocked, then re-check. |
 

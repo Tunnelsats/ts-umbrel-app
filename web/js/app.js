@@ -1200,6 +1200,7 @@ const ANNOUNCEMENT_KIND_LABELS = {
     'pinned-ip': 'TunnelSats address pinned by IP',
     'stale-endpoint': 'Old TunnelSats endpoint',
     'auto-discovery': 'Automatic IP discovery enabled',
+    'obsolete-discovery': 'Obsolete Core Lightning setting',
     'missing-endpoint': 'TunnelSats endpoint not announced',
     'config-unreadable': 'Node config file not readable',
     'verification-pending': 'Waiting for your Lightning node'
@@ -1398,7 +1399,7 @@ function announcementGuidance(diag, ctx) {
             guidance.steps = live ? liveRetrySteps : configFix(true);
             break;
         case 'auto-discovery': {
-            const disabledLine = impl === 'cln' ? 'ip-discovery=false' : 'nat=false';
+            const disabledLine = impl === 'cln' ? 'announce-addr-discovered=false' : 'nat=false';
             guidance.summary = impl === 'cln'
                 ? [shown, ' lets Core Lightning discover and announce your public IP, which can reveal your home IP.']
                 : [shown, ' lets LND discover your public IP through your router (UPnP or NAT-PMP) and announce it, which can reveal your home IP.'];
@@ -1407,6 +1408,16 @@ function announcementGuidance(diag, ctx) {
             guidance.steps = [openStep, ['Change ', lineRef, ' to ', { code: disabledLine, copy: 'Configuration line' }], ensureStep, restartStep, recheckStep].filter(Boolean);
             break;
         }
+        case 'obsolete-discovery':
+            guidance.summary = [shown, ' is obsolete and can prevent Core Lightning from starting.'];
+            guidance.steps = [
+                openStep,
+                ['Comment out ', lineRef, ' and make sure the config contains ', { code: 'announce-addr-discovered=false', copy: 'Configuration line' }, ' exactly once.'],
+                ensureStep,
+                restartStep,
+                recheckStep
+            ].filter(Boolean);
+            break;
         case 'missing-endpoint':
             if (diag.detail === 'endpoint_unknown' || !expectedLine) {
                 guidance.summary = ['TunnelSats does not know your assigned server and port, so it cannot check what your node announces.'];
@@ -3431,7 +3442,7 @@ function showManualConfigModal(nodeType, path, lines, cleanupLines = [], gossipC
         ol.innerHTML = `
             <li>Open the Umbrel <b>Files</b> app (or use SSH).</li>
             <li>Navigate to the configuration file path shown above.</li>
-            <li>Remove/comment non-TunnelSats <code>announce-addr=</code> lines, retain deliberate <code>.onion</code> values if desired, and disable <code>ip-discovery</code>.</li>
+            <li>Comment out non-TunnelSats <code>announce-addr=</code> lines and any old <code>ip-discovery=</code> lines. You may retain deliberate <code>.onion</code> announcements.</li>
             <li>Add or update each TunnelSats configuration line shown above (do not create duplicate lines).</li>
             <li>Go back to the Umbrel dashboard and restart your <b>Core Lightning</b> app.</li>
             <li>Click <b>Done</b> below after restarting your node to reconcile TunnelSats routing and fail-closed network guards.</li>

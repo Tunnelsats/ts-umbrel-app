@@ -2749,7 +2749,8 @@ class TestAnnouncementPrivacy:
                 f.write(
                     'announce-addr=198.51.100.20:9735\n'
                     'announce-addr=keepme.onion:9735\n'
-                    'ip-discovery=true\n'
+                    'ip-discovery=false\n'
+                    'announce-addr-discovered=true\n'
                 )
 
             with patch('app.DATA_DIR', tmp_dir), patch('app.CLN_CONFIG_PATH', cln_path), \
@@ -2759,7 +2760,8 @@ class TestAnnouncementPrivacy:
                 assert blocked.status_code == 409
                 assert payload['conflicts'] == [
                     'announce-addr=198.51.100.20:9735',
-                    'ip-discovery=true',
+                    'ip-discovery=false',
+                    'announce-addr-discovered=true',
                 ]
                 configured = client.post('/api/local/configure-node', json={
                     'nodeType': 'cln',
@@ -2770,18 +2772,28 @@ class TestAnnouncementPrivacy:
 
                 with open(cln_path) as f:
                     first_configured_content = f.read()
+                assert '\n# TunnelSats disabled: ip-discovery=false\n' in first_configured_content
+                assert '\n# TunnelSats disabled: announce-addr-discovered=true\n' in first_configured_content
+                assert first_configured_content.splitlines().count('announce-addr-discovered=false') == 1
+                assert 'announce-addr=198.51.100.20:9735' not in first_configured_content.splitlines()
+                assert 'announce-addr=keepme.onion:9735' in first_configured_content.splitlines()
+                assert 'announce-addr=de2.tunnelsats.com:35825' in first_configured_content.splitlines()
+
                 configured_again = client.post('/api/local/configure-node', json={'nodeType': 'cln'})
                 assert configured_again.status_code == 200
                 assert json.loads(configured_again.data)['cln_changed'] is False
                 with open(cln_path) as f:
                     assert f.read() == first_configured_content
 
-            with open(cln_path) as f:
-                content = f.read()
-            assert '\nannounce-addr=198.51.100.20:9735\n' not in content
-            assert 'announce-addr=keepme.onion:9735\n' in content
-            assert 'announce-addr=de2.tunnelsats.com:35825\n' in content
-            assert 'ip-discovery=false\n' in content
+                restored = client.post('/api/local/restore-node')
+                assert restored.status_code == 200
+                with open(cln_path) as f:
+                    restored_lines = f.read().splitlines()
+                assert 'announce-addr=198.51.100.20:9735' in restored_lines
+                assert 'announce-addr=de2.tunnelsats.com:35825' not in restored_lines
+                assert 'announce-addr-discovered=true' in restored_lines
+                assert 'announce-addr-discovered=false' not in restored_lines
+                assert 'ip-discovery=false' not in restored_lines
 
     def test_live_lnd_cleanup_withdraws_real_address_and_verifies_again(
         self, mock_lnd_announcement_cleanup
