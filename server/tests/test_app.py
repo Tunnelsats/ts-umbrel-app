@@ -3337,6 +3337,21 @@ def test_cln_docker_operations_target_only_lightningd():
 
 
 class TestSecureModeToggle:
+    @pytest.mark.parametrize(("override", "expected_ip"), [
+        ("", "10.21.21.96"),
+        ("10.21.21.97", "10.21.21.97"),
+    ])
+    def test_secure_cln_probe_uses_umbrel_cln_ip(self, override, expected_ip):
+        result = subprocess.run(
+            [sys.executable, "-c", "from app import CLN_PROBE_IP; print(CLN_PROBE_IP)"],
+            cwd=os.path.dirname(app_module.__file__),
+            env={**os.environ, "UMBREL_CLN_IP": override},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout.strip() == expected_ip
+
     @patch('app.SECURE_MODE', True)
     @patch('app.check_tcp_port', return_value=True)
     def test_list_containers_secure_mode(self, mock_tcp):
