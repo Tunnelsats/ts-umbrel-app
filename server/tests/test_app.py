@@ -2749,7 +2749,8 @@ class TestAnnouncementPrivacy:
                 f.write(
                     'announce-addr=198.51.100.20:9735\n'
                     'announce-addr=keepme.onion:9735\n'
-                    'ip-discovery=true\n'
+                    'ip-discovery=false\n'
+                    'announce-addr-discovered=true\n'
                 )
 
             with patch('app.DATA_DIR', tmp_dir), patch('app.CLN_CONFIG_PATH', cln_path), \
@@ -2759,7 +2760,8 @@ class TestAnnouncementPrivacy:
                 assert blocked.status_code == 409
                 assert payload['conflicts'] == [
                     'announce-addr=198.51.100.20:9735',
-                    'ip-discovery=true',
+                    'ip-discovery=false',
+                    'announce-addr-discovered=true',
                 ]
                 configured = client.post('/api/local/configure-node', json={
                     'nodeType': 'cln',
@@ -2770,18 +2772,45 @@ class TestAnnouncementPrivacy:
 
                 with open(cln_path) as f:
                     first_configured_content = f.read()
+                assert '\n# TunnelSats disabled: ip-discovery=false\n' in first_configured_content
+                assert '\n# TunnelSats disabled: announce-addr-discovered=true\n' in first_configured_content
+                assert first_configured_content.splitlines().count('announce-addr-discovered=false') == 1
+                assert 'announce-addr=198.51.100.20:9735' not in first_configured_content.splitlines()
+                assert 'announce-addr=keepme.onion:9735' in first_configured_content.splitlines()
+                assert 'announce-addr=de2.tunnelsats.com:35825' in first_configured_content.splitlines()
+
                 configured_again = client.post('/api/local/configure-node', json={'nodeType': 'cln'})
                 assert configured_again.status_code == 200
                 assert json.loads(configured_again.data)['cln_changed'] is False
                 with open(cln_path) as f:
                     assert f.read() == first_configured_content
 
-            with open(cln_path) as f:
-                content = f.read()
-            assert '\nannounce-addr=198.51.100.20:9735\n' not in content
-            assert 'announce-addr=keepme.onion:9735\n' in content
-            assert 'announce-addr=de2.tunnelsats.com:35825\n' in content
-            assert 'ip-discovery=false\n' in content
+                restored = client.post('/api/local/restore-node')
+                assert restored.status_code == 200
+                with open(cln_path) as f:
+                    restored_lines = f.read().splitlines()
+                assert 'announce-addr=198.51.100.20:9735' in restored_lines
+                assert 'announce-addr=de2.tunnelsats.com:35825' not in restored_lines
+                assert 'announce-addr-discovered=true' in restored_lines
+                assert 'announce-addr-discovered=false' not in restored_lines
+                assert 'ip-discovery=false' not in restored_lines
+
+    def test_cln_restore_keeps_malformed_discovery_lines_commented(self, tmp_path):
+        config = tmp_path / 'config'
+        invalid = 'announce-addr-discovered= false'
+        valid = 'announce-addr-discovered=YeS'
+        config.write_text(f'# TunnelSats disabled: {invalid}\n# TunnelSats disabled: {valid}\n'
+                          'announce-addr-discovered=false\nannounce-addr-discovered= true\n')
+
+        assert app_module.restore_node_announcement_config(
+            'cln', str(config), [invalid, valid], 'de2.tunnelsats.com', 35825
+        ) == (True, True)
+        lines = config.read_text().splitlines()
+        assert f'# TunnelSats disabled: {invalid}' in lines
+        assert valid in lines
+        assert invalid not in lines
+        assert 'announce-addr-discovered=false' not in lines
+        assert 'announce-addr-discovered= true' not in lines
 
     def test_live_lnd_cleanup_withdraws_real_address_and_verifies_again(
         self, mock_lnd_announcement_cleanup
@@ -3953,10 +3982,13 @@ def test_restore_node_secure_mode_requires_confirmation_before_decommissioning_d
             patch("app.DATA_DIR", tmp_dir), \
             patch("app.SECURE_MODE", True), \
             patch("app.lnd_exists", return_value=True), \
-            patch("app.cln_exists", return_value=False):
+            patch("app.cln_exists", return_value=False), \
+            patch("app.CLN_CONFIG_PATH", os.path.join(tmp_dir, "cln.conf")):
         meta_path = os.path.join(tmp_dir, app_module.META_FILE)
         with open(meta_path, "w") as f:
             json.dump({"vpnPort": 35825, "serverDomain": "de2.tunnelsats.com"}, f)
+        with open(app_module.CLN_CONFIG_PATH, "w") as f:
+            f.write("ip-discovery=false\n")
 
         # 1. First restore request returns manual restore instructions without removing guards.
         res1 = client.post("/api/local/restore-node")
@@ -3965,7 +3997,10 @@ def test_restore_node_secure_mode_requires_confirmation_before_decommissioning_d
         assert payload1["manual_mode"] is True
         assert payload1["requires_confirmation"] is True
         assert payload1["decommissioned"] is False
-        assert len(payload1["targets"]) == 1
+        assert [target["node_type"] for target in payload1["targets"]] == ["lnd", "cln"]
+        cln_restore_lines = payload1["targets"][1]["config_lines"]
+        assert "ip-discovery=" in cln_restore_lines
+        assert "announce-addr-discovered=false" in cln_restore_lines
         decommission_mock.assert_not_called()
 
         # 2. Second restore request with confirmManualRestore=True removes guards after manual restore.
