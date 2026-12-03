@@ -55,3 +55,7 @@
 ## [3.6.4]
 
 - Exempt Lightning REST/gRPC/WebSocket source ports (LND 8080/10009, CLN 2106/2107/2110) via native ip rule with .env RPC_BYPASS_PORTS override so Zeus and remote wallets work over local LAN and Tailscale, harden inbound WireGuard FORWARD rules, and clear target_switch_pending when decommissioned.
+
+## [3.6.5]
+
+- Fix Core Lightning (CLN v26.06+) setup and diagnostics by replacing removed ip-discovery with announce-addr-discovered=false and retiring legacy ip-discovery lines, restrict CLN container lookups strictly to lightningd (excluding app/proxy/tor sidecars), fall back to Umbrel CLN's default port 9735 in Secure Mode when port 9736 is not bound, and make Secure Mode and dashboard modals viewport-bounded and scrollable on laptop and mobile screens.
