@@ -22,7 +22,7 @@ DOCKER_NETWORK_NAME="docker-tunnelsats"
 DOCKER_NETWORK_SUBNET="10.9.9.0/25"
 DOCKER_TARGET_IP="10.9.9.9"
 UMBREL_LND_IP="${UMBREL_LND_IP:-10.21.21.9}"
-UMBREL_CLN_IP="${UMBREL_CLN_IP:-10.21.21.96}"
+export UMBREL_CLN_IP="${UMBREL_CLN_IP:-10.21.21.96}"
 DOCKER_MIN_GW_PRIORITY=100
 DOCKER_ROUTE_PROBE_DESTINATIONS=("1.1.1.1" "8.8.8.8")
 DOCKER_POLICY_STATE_FILE="${DOCKER_POLICY_STATE_FILE:-/data/tunnelsats-docker-policy-sources.json}"
@@ -3326,14 +3326,18 @@ detect_lightning_container() {
     if [[ "${SECURE_MODE}" == "true" ]]; then
         local lnd_ok=0
         local cln_ok=0
+        local cln_port
         
         # 1. Active TCP probes first (indicates a running, listening node)
         if timeout 2 bash -c 'cat < /dev/null > /dev/tcp/10.21.21.9/9735' 2>/dev/null; then
             lnd_ok=1
         fi
-        if timeout 2 bash -c 'cat < /dev/null > /dev/tcp/10.21.21.96/9736' 2>/dev/null; then
-            cln_ok=1
-        fi
+        for cln_port in 9736 9735; do
+            if timeout 2 bash -c 'cat < /dev/null > "/dev/tcp/$1/$2"' _ "${UMBREL_CLN_IP}" "${cln_port}" 2>/dev/null; then
+                cln_ok=1
+                break
+            fi
+        done
 
         # Load metadata node type configuration if available to break ties
         local meta_node=""
@@ -3361,13 +3365,13 @@ detect_lightning_container() {
         elif [ "${cln_ok}" -eq 1 ]; then
             TARGET_IMPL="cln"
             TARGET_CONTAINER_NAME="lightning_cln_1"
-            LN_TARGET_PORT="9736"
-            DOCKER_TARGET_IP="10.21.21.96"
-            log INFO "SecureMode: Detected CLN node at ${DOCKER_TARGET_IP}"
+            LN_TARGET_PORT="${cln_port}"
+            DOCKER_TARGET_IP="${UMBREL_CLN_IP}"
+            log INFO "SecureMode: Detected CLN node at ${DOCKER_TARGET_IP}:${LN_TARGET_PORT}"
             discover_secure_ipv6_target || return 1
             return 0
         fi
-        LAST_ERROR="SecureMode: No Lightning node detected (probed 10.21.21.9 and 10.21.21.96)"
+        LAST_ERROR="SecureMode: No Lightning node detected (probed 10.21.21.9 and ${UMBREL_CLN_IP})"
         return 1
     fi
 

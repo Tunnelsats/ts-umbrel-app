@@ -91,6 +91,67 @@ def test_web_role_dispatches_before_any_privileged_dataplane_startup():
     assert 'exec python3 /app/server/app.py' in source[web_dispatch:kill_switch_start]
 
 
+@pytest.mark.parametrize(("open_port", "probes", "ip_override"), [
+    ("9736", "9736", ""),
+    ("9735", "9736\n9735", ""),
+    ("", "9736\n9735", ""),
+    ("9735", "9736\n9735", "10.21.21.97"),
+])
+def test_secure_cln_listener_drives_dnat_and_forward_rules(open_port, probes, ip_override):
+    expected_ip = ip_override or "10.21.21.96"
+    result = run_bash(
+        f'''
+UMBREL_CLN_IP="{ip_override}"
+source "$1"
+expected_ip="{expected_ip}"
+[[ "$(bash -c 'printf "%s" "$UMBREL_CLN_IP"')" == "$expected_ip" ]]
+SECURE_MODE=true
+K3S_MODE=false
+TUNNELSATS_META_PATH="${{POLICY_TEST_STATE_FILE}}.meta"
+FORWARDING_PORT=23217
+probe_log="${{POLICY_TEST_STATE_FILE}}.probes"
+rule_log="${{POLICY_TEST_STATE_FILE}}.rules"
+open_port="{open_port}"
+
+timeout() {{
+    [[ "${{6:-}}" == "$expected_ip" ]] || return 1
+    printf '%s\\n' "$7" >> "$probe_log"
+    [[ "$7" == "$open_port" ]]
+}}
+discover_secure_ipv6_target() {{ :; }}
+iptables() {{
+    printf '%s\\n' "$*" >> "$rule_log"
+    if [[ "$*" == "-S FORWARD" ]]; then
+        awk '/^-I FORWARD [0-9]+ .*tunnelsats-rpc-reply-only/ {{ sub(/^-I FORWARD [0-9]+ /, "-A FORWARD "); print }}' "$rule_log"
+    fi
+    if [[ "$1" == "-C" && "$2" == "FORWARD" ]]; then
+        grep -Fqx -- "-I FORWARD 1 ${{*:3}}" "$rule_log"
+    else
+        [[ " $* " != *" -C "* ]]
+    fi
+}}
+
+if detect_lightning_container; then
+    [[ -n "$open_port" ]]
+    [[ "${{TARGET_IMPL}}" == "cln" ]]
+    [[ "${{DOCKER_TARGET_IP}}" == "$expected_ip" ]]
+    [[ "${{LN_TARGET_PORT}}" == "$open_port" ]]
+    ensure_nat_forward_rules || {{ echo "$LAST_ERROR" >&2; exit 1; }}
+    grep -F -- '-t nat -I PREROUTING ' "$rule_log" | grep -F -- "--to-destination $expected_ip:$open_port"
+    grep -F -- '-I FORWARD ' "$rule_log" | grep -F -- "-d $expected_ip -p tcp --dport $open_port " \
+        | grep -F -- 'tunnelsats-forward-in'
+    RPC_BYPASS_PORTS="$open_port"
+    if normalize_rpc_bypass_ports; then exit 1; fi
+else
+    [[ -z "$open_port" ]]
+    [[ ! -e "$rule_log" ]]
+fi
+[[ "$(cat "$probe_log")" == "{probes}" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_k3s_target_discovery_honors_persisted_node_type():
     result = run_bash(
         r'''

@@ -3335,7 +3335,52 @@ class TestK3SModeSupport:
         assert len(svc_calls) == 2
 
 
+def test_cln_docker_operations_target_only_lightningd():
+    names = ["app_proxy", "app", "tor", "web", "ui", "lightningd"]
+    containers = [
+        {
+            "Names": [f"/core-lightning_{name}_1"],
+            "Id": name,
+            "NetworkSettings": {"Networks": {"umbrel_main_network": {"IPAddress": f"10.21.21.{ip}"}}},
+        }
+        for ip, name in enumerate(names, start=91)
+    ]
+    pubkey = "02" + "a" * 64
+    getinfo = json.dumps({
+        "id": pubkey,
+        "address": [{"address": "us3.tunnelsats.com", "port": 23217}],
+    })
+    pattern = app_module.CLN_CONTAINER_PATTERN
+    with patch("app.SECURE_MODE", False), patch("app.K3S_MODE", False), \
+            patch("app.list_containers", return_value=containers), \
+            patch("app.docker_exec", return_value=(True, getinfo)) as docker_exec, \
+            patch("app.docker_api_post", return_value=True) as docker_post:
+        assert app_module.container_ip_by_match(pattern) == "10.21.21.96"
+        assert app_module.clean_and_verify_cln_announcements("us3.tunnelsats.com", 23217, False) == (True, [], [])
+        docker_exec.assert_called_once_with("lightningd", ["lightning-cli", "getinfo"])
+        docker_exec.reset_mock()
+        assert app_module._discover_local_node_pubkey_direct({"nodeType": "cln"}) == pubkey
+        docker_exec.assert_called_once_with("lightningd", ["lightning-cli", "getinfo"])
+        assert app_module.restart_container_by_pattern(pattern)
+        docker_post.assert_called_once_with("/containers/lightningd/restart")
+
+
 class TestSecureModeToggle:
+    @pytest.mark.parametrize(("override", "expected_ip"), [
+        ("", "10.21.21.96"),
+        ("10.21.21.97", "10.21.21.97"),
+    ])
+    def test_secure_cln_probe_uses_umbrel_cln_ip(self, override, expected_ip):
+        result = subprocess.run(
+            [sys.executable, "-c", "from app import CLN_PROBE_IP; print(CLN_PROBE_IP)"],
+            cwd=os.path.dirname(app_module.__file__),
+            env={**os.environ, "UMBREL_CLN_IP": override},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout.strip() == expected_ip
+
     @patch('app.SECURE_MODE', True)
     @patch('app.check_tcp_port', return_value=True)
     def test_list_containers_secure_mode(self, mock_tcp):
@@ -3344,6 +3389,21 @@ class TestSecureModeToggle:
         assert len(containers) == 2
         assert containers[0]["Names"] == ["/lightning_lnd_1"]
         assert containers[1]["Names"] == ["/lightning_cln_1"]
+
+    @pytest.mark.parametrize("open_port, expected_probes", [(9736, [9736]), (9735, [9736, 9735]), (None, [9736, 9735])])
+    def test_secure_cln_listener_preference(self, open_port, expected_probes):
+        with patch("app.SECURE_MODE", True), patch("app.K3S_MODE", False), \
+                patch("app.os.path.exists", return_value=False), \
+                patch("app.check_tcp_port_cached", side_effect=lambda ip, port:
+                      ip == app_module.CLN_PROBE_IP and port == open_port) as probe:
+            for actual in (
+                app_module.cln_exists,
+                lambda: app_module.detect_node_running_state("cln")[1],
+                lambda: bool(app_module.list_containers()),
+            ):
+                probe.reset_mock()
+                assert actual() is (open_port is not None)
+                assert [port for (ip, port), _ in probe.call_args_list if ip == app_module.CLN_PROBE_IP] == expected_probes
 
     @patch('app.SECURE_MODE', True)
     @patch('app.lnd_exists', return_value=True)

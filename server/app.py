@@ -146,12 +146,13 @@ CLN_CONFIG_PATH = "/lightning-data/cln/config"
 LND_HOST_CONFIG_PATH = "/home/umbrel/umbrel/app-data/lightning/data/lnd/lnd.conf"
 LND_PROBE_IP = "10.21.21.9"
 LND_PROBE_PORT = 9735
-CLN_PROBE_IP = "10.21.21.96"
+CLN_PROBE_IP = os.environ.get("UMBREL_CLN_IP") or "10.21.21.96"
 CLN_PROBE_PORT = 9736
+CLN_UMBREL_DEFAULT_PORT = 9735
 LND_RESTART_DELAY = 3  # Seconds to wait for middleware to generate umbrel-lnd.conf
 LND_CONTAINER_PATTERN = r"(^|[_-])(lightning[_-]lnd|lnd)(?:[_-]?\d+)?$"
 LND_MIDDLEWARE_PATTERN = r"(^|[_-])(lightning[_-]app|lnd[_-]app|lightning[_-]ui)(?:[_-]?\d+)?$"
-CLN_CONTAINER_PATTERN = r"(^|[_-])(core-lightning|clightning|lightningd|cln)([_-]|\d|$)"
+CLN_CONTAINER_PATTERN = r"(^|[_-])(core-lightning|clightning|lightningd|cln)(?:[_-]?\d+)?$"
 WG_INTERFACE_NAME = "tunnelsatsv2"
 WG_HANDSHAKE_MAX_AGE_SECONDS = 180
 ANNOUNCEMENT_CONFLICT_ERROR = (
@@ -3140,6 +3141,13 @@ def k8s_wait_for_pod_termination(pod_name, namespace=None, pod_uid=None, timeout
     return False
 
 
+def _secure_cln_is_listening() -> bool:
+    # The additional listener takes precedence when the Umbrel app configures it.
+    return check_tcp_port_cached(CLN_PROBE_IP, CLN_PROBE_PORT) or check_tcp_port_cached(
+        CLN_PROBE_IP, CLN_UMBREL_DEFAULT_PORT
+    )
+
+
 def list_containers():
     """Return the running container/pod list for the active mode."""
     if K3S_MODE:
@@ -3156,7 +3164,7 @@ def list_containers():
                 "NetworkSettings": {"Networks": {"umbrel_main_network": {"IPAddress": LND_PROBE_IP}}}
             })
         cln_container_config, _ = resolve_node_config("cln")
-        if check_tcp_port_cached(CLN_PROBE_IP, CLN_PROBE_PORT) or (cln_container_config and os.path.exists(cln_container_config)):
+        if _secure_cln_is_listening() or (cln_container_config and os.path.exists(cln_container_config)):
             containers.append({
                 "Names": ["/lightning_cln_1"],
                 "Id": "cln_probe_id",
@@ -3180,7 +3188,7 @@ def cln_exists():
     if K3S_MODE:
         return bool(k8s_get_pod_name(CLN_K8S_POD_SELECTOR, namespace=CLN_K8S_NAMESPACE))
     if SECURE_MODE:
-        return check_tcp_port_cached(CLN_PROBE_IP, CLN_PROBE_PORT)
+        return _secure_cln_is_listening()
     return bool(container_ids_by_match(CLN_CONTAINER_PATTERN))
 
 
@@ -3257,9 +3265,8 @@ def detect_node_running_state(node_type: str) -> Tuple[bool, bool]:
         return True, bool(res)
 
     if SECURE_MODE:
-        probe_ip = LND_PROBE_IP if is_lnd else CLN_PROBE_IP
-        probe_port = LND_PROBE_PORT if is_lnd else CLN_PROBE_PORT
-        return True, bool(check_tcp_port_cached(probe_ip, probe_port))
+        listening = check_tcp_port_cached(LND_PROBE_IP, LND_PROBE_PORT) if is_lnd else _secure_cln_is_listening()
+        return True, listening
 
     if K3S_MODE:
         selector = LND_K8S_POD_SELECTOR if is_lnd else CLN_K8S_POD_SELECTOR
