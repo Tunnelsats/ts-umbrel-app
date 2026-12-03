@@ -2795,6 +2795,23 @@ class TestAnnouncementPrivacy:
                 assert 'announce-addr-discovered=false' not in restored_lines
                 assert 'ip-discovery=false' not in restored_lines
 
+    def test_cln_restore_keeps_malformed_discovery_lines_commented(self, tmp_path):
+        config = tmp_path / 'config'
+        invalid = 'announce-addr-discovered= false'
+        valid = 'announce-addr-discovered=YeS'
+        config.write_text(f'# TunnelSats disabled: {invalid}\n# TunnelSats disabled: {valid}\n'
+                          'announce-addr-discovered=false\nannounce-addr-discovered= true\n')
+
+        assert app_module.restore_node_announcement_config(
+            'cln', str(config), [invalid, valid], 'de2.tunnelsats.com', 35825
+        ) == (True, True)
+        lines = config.read_text().splitlines()
+        assert f'# TunnelSats disabled: {invalid}' in lines
+        assert valid in lines
+        assert invalid not in lines
+        assert 'announce-addr-discovered=false' not in lines
+        assert 'announce-addr-discovered= true' not in lines
+
     def test_live_lnd_cleanup_withdraws_real_address_and_verifies_again(
         self, mock_lnd_announcement_cleanup
     ):

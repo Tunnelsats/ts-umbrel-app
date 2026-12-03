@@ -290,7 +290,8 @@ class TestConfigDiagnostics:
 
     def test_cln_conflicts_never_offer_lnd_withdraw_commands(self):
         audit = self._audit(
-            'announce-addr=203.0.113.5\nannounce-addr-discovered=true\nip-discovery=false\n',
+            'announce-addr=203.0.113.5\nannounce-addr-discovered=true\nip-discovery=false\n'
+            'announce-addr-discovered= false\n',
             node_type='cln',
         )
         diagnostics = app_module.build_config_announcement_diagnostics(
@@ -308,6 +309,8 @@ class TestConfigDiagnostics:
                   line='announce-addr-discovered=true', line_number=2, **common),
             _diag('obsolete-discovery', setting='ip-discovery', value='false',
                   line='ip-discovery=false', line_number=3, **common),
+            _diag('invalid-discovery', setting='announce-addr-discovered', value='false',
+                  line='announce-addr-discovered= false', line_number=4, **common),
         ]
 
     def test_missing_endpoint_is_reported_with_the_line_to_add(self):

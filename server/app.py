@@ -1030,6 +1030,7 @@ def _config_bool(value: str) -> Optional[bool]:
 CLN_DISCOVERY_KEY = "announce-addr-discovered"
 CLN_LEGACY_DISCOVERY_KEY = "ip-discovery"
 CLN_DISCOVERY_DISABLED = f"{CLN_DISCOVERY_KEY}=false"
+CLN_DISCOVERY_LINE_PATTERN = re.compile(rf"{CLN_DISCOVERY_KEY}=(?ai:yes|true|no|false|auto|default)")
 
 
 def _node_announcement_keys(node_type: str) -> Tuple[str, ...]:
@@ -1071,6 +1072,10 @@ def audit_node_announcement_config(
     for entry in entries:
         key = entry["key"]
         value = entry["value"]
+        if key == CLN_DISCOVERY_KEY and not CLN_DISCOVERY_LINE_PATTERN.fullmatch(entry["line"]):
+            conflicts.append(entry["line"])
+            conflict_entries.append(entry)
+            continue
         if node_type == "lnd":
             is_conflict = (
                 (key == "externalip" and not _is_onion_address(value))
@@ -1778,6 +1783,9 @@ def build_config_announcement_diagnostics(
         if key == CLN_LEGACY_DISCOVERY_KEY:
             diagnostics.append(_announcement_diagnostic(node_type, "obsolete-discovery", "config_file", **fields))
             continue
+        if key == CLN_DISCOVERY_KEY and not CLN_DISCOVERY_LINE_PATTERN.fullmatch(str(entry.get("line", ""))):
+            diagnostics.append(_announcement_diagnostic(node_type, "invalid-discovery", "config_file", **fields))
+            continue
         if key in ("nat", CLN_DISCOVERY_KEY):
             diagnostics.append(_announcement_diagnostic(node_type, "auto-discovery", "config_file", **fields))
             continue
@@ -2068,8 +2076,12 @@ def restore_node_announcement_config(
     for saved_line in backup_lines:
         if node_type == "cln":
             entries = _parse_active_config_entries([saved_line])
-            if entries and entries[0]["key"] == CLN_LEGACY_DISCOVERY_KEY:
-                continue
+            if entries:
+                key = entries[0]["key"]
+                if key == CLN_LEGACY_DISCOVERY_KEY:
+                    continue
+                if key == CLN_DISCOVERY_KEY and not CLN_DISCOVERY_LINE_PATTERN.fullmatch(entries[0]["line"]):
+                    continue
         expected_counts[saved_line] = expected_counts.get(saved_line, 0) + 1
     restored_counts: Dict[str, int] = {}
     expected_endpoint = f"{dns}:{port}"
@@ -2109,7 +2121,8 @@ def restore_node_announcement_config(
                 entry["key"] == "announce-addr"
                 and entry["value"].lower() == expected_endpoint.lower()
             ) or (
-                entry["key"] == CLN_DISCOVERY_KEY and _config_bool(entry["value"]) is False
+                entry["key"] == CLN_DISCOVERY_KEY
+                and (_config_bool(entry["value"]) is False or not CLN_DISCOVERY_LINE_PATTERN.fullmatch(saved))
             ) or (
                 entry["key"] == CLN_LEGACY_DISCOVERY_KEY
             ) or (

@@ -2830,7 +2830,10 @@ describe('Issue #170: actionable status diagnostics', () => {
         expect(message).not.toContain('missing expected announcement');
     });
 
-    test('Core Lightning config guidance replaces the obsolete discovery setting', async () => {
+    test.each([
+        ['obsolete-discovery', 'ip-discovery', 'ip-discovery=false', 'Obsolete Core Lightning setting'],
+        ['invalid-discovery', 'announce-addr-discovered', 'announce-addr-discovered= false', 'Invalid Core Lightning discovery setting']
+    ])('Core Lightning config guidance fixes %s', async (kind, setting, line, title) => {
         mockStatus(blockedStatus({
             secure_mode: true,
             target_impl: 'cln',
@@ -2840,8 +2843,7 @@ describe('Issue #170: actionable status diagnostics', () => {
             last_error_code: 'announcement_conflict',
             announcement_diagnostics: [
                 diag({
-                    impl: 'cln', kind: 'obsolete-discovery', setting: 'ip-discovery',
-                    line: 'ip-discovery=false', line_number: 4,
+                    impl: 'cln', kind, setting, line, line_number: 4,
                     expected_line: `announce-addr=${EXPECTED}`
                 })
             ]
@@ -2849,7 +2851,7 @@ describe('Issue #170: actionable status diagnostics', () => {
         await window.fetchStatus();
 
         const card = document.querySelector('.ts-diag-card');
-        expect(card.textContent).toContain('Obsolete Core Lightning setting');
+        expect(card.textContent).toContain(title);
         expect(card.textContent).toContain('Comment out line 4');
         expect(card.textContent).toContain('announce-addr-discovered=false');
     });

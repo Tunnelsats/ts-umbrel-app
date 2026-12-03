@@ -1201,6 +1201,7 @@ const ANNOUNCEMENT_KIND_LABELS = {
     'stale-endpoint': 'Old TunnelSats endpoint',
     'auto-discovery': 'Automatic IP discovery enabled',
     'obsolete-discovery': 'Obsolete Core Lightning setting',
+    'invalid-discovery': 'Invalid Core Lightning discovery setting',
     'missing-endpoint': 'TunnelSats endpoint not announced',
     'config-unreadable': 'Node config file not readable',
     'verification-pending': 'Waiting for your Lightning node'
@@ -1409,7 +1410,10 @@ function announcementGuidance(diag, ctx) {
             break;
         }
         case 'obsolete-discovery':
-            guidance.summary = [shown, ' is obsolete and can prevent Core Lightning from starting.'];
+        case 'invalid-discovery':
+            guidance.summary = diag.kind === 'obsolete-discovery'
+                ? [shown, ' is obsolete and can prevent Core Lightning from starting.']
+                : [shown, ' has invalid syntax that can prevent Core Lightning from starting.'];
             guidance.steps = [
                 openStep,
                 ['Comment out ', lineRef, ' and make sure the config contains ', { code: 'announce-addr-discovered=false', copy: 'Configuration line' }, ' exactly once.'],
