@@ -98,12 +98,12 @@ sudo docker compose -f /home/umbrel/umbrel/app-data/tunnelsats-community/docker-
 2. **Switching:** To protect the other node, select it under **Configure Lightning Node** and click **Configure Node**. In standard mode, TunnelSats never switches on its own: while the protected node is stopped or restarting, it stays blocked and the dashboard shows **Waiting for LND** (or Core Lightning) until it runs again.
 3. **Both installed:** Both apps can run side by side. In standard mode, TunnelSats attaches only the protected node to its Docker network and detaches any other container from it.
 
-### 8. Why does CLN use port 9736 internally?
+### 8. Which internal port does TunnelSats use for CLN?
 When TunnelSats detects CLN, it handles two distinct ports:
-- **Internal (9736):** This is the local bind port required by the Umbrel architecture. It is used for local communication inside the Docker network.
+- **Internal:** Standard Mode uses the listener on `9736` on the TunnelSats Docker network. Secure Mode prefers `9736` when available and falls back to Umbrel's default listener on `9735`.
 - **External (VPN Port):** This is the port assigned by your TunnelSats subscription (e.g., 39486). This port is gossiped to the network so other nodes can reach you.
 
-TunnelSats handles this mapping automatically - you do not need to manually change your CLN `bind-addr`.
+TunnelSats maps the assigned external port to the detected listener. In Secure Mode, the Umbrel default listener works without adding a second `bind-addr` line.
 
 ### 9. How do I safely uninstall the TunnelSats App on Umbrel?
 
