@@ -3905,10 +3905,13 @@ def test_restore_node_secure_mode_requires_confirmation_before_decommissioning_d
             patch("app.DATA_DIR", tmp_dir), \
             patch("app.SECURE_MODE", True), \
             patch("app.lnd_exists", return_value=True), \
-            patch("app.cln_exists", return_value=False):
+            patch("app.cln_exists", return_value=False), \
+            patch("app.CLN_CONFIG_PATH", os.path.join(tmp_dir, "cln.conf")):
         meta_path = os.path.join(tmp_dir, app_module.META_FILE)
         with open(meta_path, "w") as f:
             json.dump({"vpnPort": 35825, "serverDomain": "de2.tunnelsats.com"}, f)
+        with open(app_module.CLN_CONFIG_PATH, "w") as f:
+            f.write("ip-discovery=false\n")
 
         # 1. First restore request returns manual restore instructions without removing guards.
         res1 = client.post("/api/local/restore-node")
@@ -3917,7 +3920,10 @@ def test_restore_node_secure_mode_requires_confirmation_before_decommissioning_d
         assert payload1["manual_mode"] is True
         assert payload1["requires_confirmation"] is True
         assert payload1["decommissioned"] is False
-        assert len(payload1["targets"]) == 1
+        assert [target["node_type"] for target in payload1["targets"]] == ["lnd", "cln"]
+        cln_restore_lines = payload1["targets"][1]["config_lines"]
+        assert "ip-discovery=" in cln_restore_lines
+        assert "announce-addr-discovered=false" in cln_restore_lines
         decommission_mock.assert_not_called()
 
         # 2. Second restore request with confirmManualRestore=True removes guards after manual restore.

@@ -6504,6 +6504,7 @@ def restore_node():
                     "bind-addr=",
                     "announce-addr=",
                     CLN_DISCOVERY_DISABLED,
+                    f"{CLN_LEGACY_DISCOVERY_KEY}=",
                     "always-use-proxy=",
                 ],
                 "restore_notes": [

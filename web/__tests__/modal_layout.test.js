@@ -301,7 +301,7 @@ describe('Rendered Modal Viewport & Scroll Layout (#209)', () => {
                             {
                                 node_type: 'cln',
                                 config_path: '/home/umbrel/umbrel/app-data/core-lightning/data/lightningd/config',
-                                config_lines: ['bind-addr=', 'announce-addr=', 'announce-addr-discovered=false', 'always-use-proxy='],
+                                config_lines: ['bind-addr=', 'announce-addr=', 'announce-addr-discovered=false', 'ip-discovery=', 'always-use-proxy='],
                                 restore_notes: ['Only re-enable old announce-addr or announce-addr-discovered settings you deliberately want to publish.']
                             }
                         ], true);
