@@ -66,8 +66,15 @@ function startStaticServer() {
     });
 }
 
-async function waitForDebuggerWs(cdpPort) {
-    for (let attempt = 0; attempt < 50; attempt += 1) {
+async function waitForDebuggerWs(cdpPort, getProcessFailure, getStderr) {
+    for (let attempt = 0; attempt < 150; attempt += 1) {
+        const procFailure = getProcessFailure();
+        if (procFailure) {
+            const stderr = getStderr().trim();
+            throw new Error(
+                stderr ? `${procFailure}\nChrome stderr:\n${stderr}` : procFailure
+            );
+        }
         try {
             const res = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);
             const targets = await res.json();
@@ -78,7 +85,12 @@ async function waitForDebuggerWs(cdpPort) {
         }
         await new Promise((r) => setTimeout(r, 150));
     }
-    throw new Error('Timed out waiting for headless Chrome CDP endpoint');
+    const stderr = getStderr().trim();
+    throw new Error(
+        stderr
+            ? `Timed out waiting for headless Chrome CDP endpoint\nChrome stderr:\n${stderr}`
+            : 'Timed out waiting for headless Chrome CDP endpoint'
+    );
 }
 
 describe('Rendered Modal Viewport & Scroll Layout (#209)', () => {
@@ -107,19 +119,47 @@ describe('Rendered Modal Viewport & Scroll Layout (#209)', () => {
             [
                 '--headless=new',
                 '--no-sandbox',
+                '--disable-setuid-sandbox',
                 '--disable-gpu',
                 '--disable-dev-shm-usage',
+                '--no-first-run',
+                '--no-default-browser-check',
+                '--disable-extensions',
+                '--disable-background-networking',
+                '--disable-crash-reporter',
+                '--remote-debugging-address=127.0.0.1',
                 `--user-data-dir=${userDataDir}`,
                 `--remote-debugging-port=${cdpPort}`,
                 `http://127.0.0.1:${port}/`,
             ],
-            { stdio: 'ignore' }
+            { stdio: ['ignore', 'ignore', 'pipe'] }
         );
+
+        let stderrBuf = '';
+        let processFailure = null;
+        if (chrome.stderr) {
+            chrome.stderr.setEncoding('utf8');
+            chrome.stderr.on('data', (chunk) => {
+                stderrBuf = (stderrBuf + chunk).slice(-4096);
+            });
+        }
+        chrome.once('error', (err) => {
+            processFailure = `Headless Chrome failed to start: ${err.message}`;
+        });
+        chrome.once('exit', (code, signal) => {
+            if (!processFailure) {
+                processFailure = `Headless Chrome exited before CDP became ready (code=${code}, signal=${signal})`;
+            }
+        });
 
         let ws = null;
         let failPending = () => {};
         try {
-            const wsUrl = await waitForDebuggerWs(cdpPort);
+            const wsUrl = await waitForDebuggerWs(
+                cdpPort,
+                () => processFailure,
+                () => stderrBuf
+            );
             ws = new WebSocket(wsUrl);
             await new Promise((resolve, reject) => {
                 const openTimer = setTimeout(() => reject(new Error('Timed out opening Chrome CDP WebSocket')), 10000);
@@ -343,12 +383,24 @@ describe('Rendered Modal Viewport & Scroll Layout (#209)', () => {
             if (ws) {
                 try { ws.close(); } catch {}
             }
+            if (chrome.stderr) {
+                chrome.stderr.destroy();
+            }
             try { chrome.kill('SIGKILL'); } catch {}
+            if (chrome.exitCode === null && chrome.signalCode === null) {
+                await new Promise((resolve) => {
+                    const exitTimer = setTimeout(resolve, 2000);
+                    chrome.once('close', () => {
+                        clearTimeout(exitTimer);
+                        resolve();
+                    });
+                });
+            }
             if (typeof server.closeAllConnections === 'function') {
                 server.closeAllConnections();
             }
             server.close();
-            fs.rmSync(userDataDir, { recursive: true, force: true });
+            fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         }
-    }, 30000);
+    }, 45000);
 });
