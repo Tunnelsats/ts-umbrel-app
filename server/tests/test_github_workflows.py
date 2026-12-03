@@ -170,7 +170,7 @@ def test_dockerfile_compiles_tailwind_css_in_multistage_build_and_git_ignores_di
     }
     assert "web/dist/" in gitignore_entries
     assert "tunnelsats-community/gallery/source/*" in gitignore_entries
-    assert "tunnelsats/gallery/source/*" in gitignore_entries
+    assert "tunnelsats/gallery/source/*" not in gitignore_entries
 
     docker_release_text = (WORKFLOWS_DIR / "docker-release.yml").read_text(encoding="utf-8")
     assert "tunnelsats-community/umbrel-app.yml" in docker_release_text

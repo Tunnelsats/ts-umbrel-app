@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -8,8 +9,29 @@ import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+PROMOTE_SCRIPT_PATH = REPO_ROOT / "scripts" / "promote_official_store.py"
 DEFAULT_SUBMISSION_URL = "https://github.com/getumbrel/umbrel-apps/pull/4919"
 OFFICIAL_DEFAULT_GALLERY = ["1.webp", "2.webp", "3.webp", "4.webp"]
+EXPECTED_OFFICIAL_COMMUNITY_NOTICE = (
+    "🚨 **Installed TunnelSats from the TunnelSats Community App Store before November 27? "
+    "Read this before updating.**\n"
+    "This update replaces your app with the version from the Umbrel App Store, and your "
+    "subscription won't carry over on its own. Until it's set up again, your node stays "
+    "off clearnet (Tor keeps working).\n"
+    "- **To stay with the Community App Store:** don't update. Uninstall TunnelSats "
+    "(skip the in-app Restore step), then install TunnelSats (Community) from the "
+    "TunnelSats Community App Store. Your subscription loads automatically.\n"
+    "- **To switch to the Umbrel App Store version:** update, import your saved "
+    "tunnelsats.conf file in the Subscribe / Import tab, then restart your Umbrel."
+)
+
+
+@pytest.fixture
+def promote_module():
+    spec = importlib.util.spec_from_file_location("promote_official_store", PROMOTE_SCRIPT_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def environment_map(service):
@@ -67,7 +89,9 @@ def test_canonical_community_source_manifest_and_gitkeep_parity():
     data_idx = daemon_volumes.index("${APP_DATA_DIR}/../tunnelsats-data:/data")
     assert daemon_volumes[data_idx + 1] == "${APP_DATA_DIR}/runtime:/run/tunnelsats"
 
-    manifest = yaml.safe_load((REPO_ROOT / "tunnelsats-community" / "umbrel-app.yml").read_text(encoding="utf-8"))
+    manifest_raw = (REPO_ROOT / "tunnelsats-community" / "umbrel-app.yml").read_text(encoding="utf-8")
+    assert "\u2014" not in manifest_raw
+    manifest = yaml.safe_load(manifest_raw)
     assert manifest["id"] == "tunnelsats-community"
     assert manifest["name"] == "TunnelSats (Community)"
     assert manifest["port"] == 9741
@@ -88,12 +112,8 @@ def test_canonical_community_source_manifest_and_gitkeep_parity():
     assert manifest["widgets"][1]["example"]["progressLabel"] == "14.2 / 100 GB (14%)"
     assert manifest["widgets"][1]["example"]["progress"] == 0.14
 
-    # Temporary conflict-guard stub stays valid and free of hardcoded container_name until Official v3.6.3 merges
-    stub_manifest = yaml.safe_load((REPO_ROOT / "tunnelsats" / "umbrel-app.yml").read_text(encoding="utf-8"))
-    stub_compose = yaml.safe_load((REPO_ROOT / "tunnelsats" / "docker-compose.yml").read_text(encoding="utf-8"))
-    assert stub_manifest["id"] == "tunnelsats"
-    assert "container_name" not in stub_compose["services"]["tunnelsats-web"]
-    assert "container_name" not in stub_compose["services"]["tunnelsats-daemon"]
+    # Legacy tunnelsats/ conflict-guard stub has been retired now that Official Store >= v3.6.4 is live
+    assert not (REPO_ROOT / "tunnelsats").exists()
 
 
 def test_promotion_generates_linter_compatible_split_manifest(tmp_path):
@@ -168,8 +188,17 @@ def test_promotion_generates_linter_compatible_split_manifest(tmp_path):
         "${APP_DATA_DIR}/../core-lightning/data/lightningd:/lightning-data/cln:ro",
     ]
 
-    source_manifest = yaml.safe_load((project / "tunnelsats-community" / "umbrel-app.yml").read_text(encoding="utf-8"))
-    promoted_manifest = yaml.safe_load((target_dir / "umbrel-app.yml").read_text(encoding="utf-8"))
+    source_manifest_raw = (project / "tunnelsats-community" / "umbrel-app.yml").read_text(encoding="utf-8")
+    source_manifest = yaml.safe_load(source_manifest_raw)
+    promoted_manifest_raw = (target_dir / "umbrel-app.yml").read_text(encoding="utf-8")
+    promoted_compose_raw = (target_dir / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "\u2014" not in source_manifest_raw
+    assert "\u2014" not in promoted_manifest_raw
+    assert "\u2014" not in promoted_compose_raw
+    assert "releaseNotes: |-\n" in promoted_manifest_raw
+    assert all(line == line.rstrip(" \t") for line in promoted_manifest_raw.splitlines())
+
+    promoted_manifest = yaml.safe_load(promoted_manifest_raw)
     assert promoted_manifest["id"] == "tunnelsats"
     assert promoted_manifest["storage"] == {"dataRoot": "data"}
     assert promoted_manifest["name"] == "TunnelSats"
@@ -182,11 +211,12 @@ def test_promotion_generates_linter_compatible_split_manifest(tmp_path):
     assert "tunnelsats-community" not in promoted_manifest["description"]
     assert "TunnelSats (Community)" not in promoted_manifest["description"]
     assert "Migrating from legacy Community" not in promoted_manifest["description"]
-    assert promoted_manifest["releaseNotes"].startswith(
-        "Community Store users: Do NOT click Update here (switches to Official Secure Mode)."
+    expected_release_notes = (
+        f"{EXPECTED_OFFICIAL_COMMUNITY_NOTICE}\n\n"
+        f"**What's new:** {source_manifest['releaseNotes']}\n\n"
+        f"Full release notes: https://github.com/Tunnelsats/ts-umbrel-app/releases/tag/v{source_manifest['version']}"
     )
-    assert source_manifest["releaseNotes"] in promoted_manifest["releaseNotes"]
-    assert "\n" not in promoted_manifest["releaseNotes"]
+    assert promoted_manifest["releaseNotes"] == expected_release_notes
     assert "icon" not in promoted_manifest
     assert promoted_manifest["gallery"] == OFFICIAL_DEFAULT_GALLERY
     assert promoted_manifest["widgets"] == source_manifest["widgets"]
@@ -484,17 +514,24 @@ def test_promotion_rejects_legacy_tunnelsats_stub_and_community_description_leak
     target = tmp_path / "out"
     digest = "sha256:" + ("9" * 64)
 
-    # Attempting to promote the temporary legacy tunnelsats/ stub must fail closed
+    # Synthesizing a legacy id: tunnelsats source directory must fail closed
+    legacy_stub = tmp_path / "legacy-tunnelsats-stub"
+    shutil.copytree(REPO_ROOT / "tunnelsats-community", legacy_stub)
+    legacy_manifest_path = legacy_stub / "umbrel-app.yml"
+    legacy_manifest = yaml.safe_load(legacy_manifest_path.read_text(encoding="utf-8"))
+    legacy_manifest["id"] = "tunnelsats"
+    legacy_manifest_path.write_text(yaml.safe_dump(legacy_manifest), encoding="utf-8")
+
     stub_res = subprocess.run(
         [
             "python3",
             str(promote_script),
             "--source-dir",
-            str(REPO_ROOT / "tunnelsats"),
+            str(legacy_stub),
             "--target-dir",
             str(target),
             "--version",
-            "3.6.3",
+            "3.6.5",
             "--digest",
             digest,
         ],
@@ -523,7 +560,7 @@ def test_promotion_rejects_legacy_tunnelsats_stub_and_community_description_leak
             "--target-dir",
             str(target),
             "--version",
-            "3.6.3",
+            "3.6.5",
             "--digest",
             digest,
         ],
@@ -553,7 +590,7 @@ def test_promotion_no_community_notice_flag_omits_migration_prefix(tmp_path):
             "--target-dir",
             str(target),
             "--version",
-            "3.6.3",
+            "3.6.5",
             "--digest",
             digest,
             "--no-community-notice",
@@ -563,7 +600,252 @@ def test_promotion_no_community_notice_flag_omits_migration_prefix(tmp_path):
         text=True,
     )
     assert res.returncode == 0, res.stderr
-    promoted = yaml.safe_load((target / "umbrel-app.yml").read_text(encoding="utf-8"))
-    assert promoted["releaseNotes"] == source_manifest["releaseNotes"]
-    assert "Community Store users: Do NOT click Update here" not in promoted["releaseNotes"]
+    promoted_raw = (target / "umbrel-app.yml").read_text(encoding="utf-8")
+    assert "releaseNotes: |-\n" in promoted_raw
+    assert "\u2014" not in promoted_raw
+    promoted = yaml.safe_load(promoted_raw)
+    assert promoted["releaseNotes"] == (
+        f"**What's new:** {source_manifest['releaseNotes']}\n\n"
+        "Full release notes: https://github.com/Tunnelsats/ts-umbrel-app/releases/tag/v3.6.5"
+    )
+    assert "Installed TunnelSats from the TunnelSats Community App Store before November 27?" not in promoted["releaseNotes"]
+
+
+def test_promotion_preserves_multiline_and_bulleted_release_notes(promote_module):
+    source_manifest = yaml.safe_load(
+        (REPO_ROOT / "tunnelsats-community" / "umbrel-app.yml").read_text(encoding="utf-8")
+    )
+    bulleted = (
+        "- Fixes Core Lightning (CLN v26.06+) setup instructions.   \r\n"
+        "- Automatically detects Core Lightning's default port 9735.\r\n"
+        "\r\n\r\n\r\n"
+        "- Makes modals fit cleanly on laptop and mobile screens.  "
+    )
+    source_manifest["releaseNotes"] = bulleted
+
+    rendered = promote_module.render_official_manifest(
+        source_manifest,
+        "3.6.5",
+        DEFAULT_SUBMISSION_URL,
+        OFFICIAL_DEFAULT_GALLERY,
+        include_community_notice=True,
+    )
+    assert "releaseNotes: |-\n" in rendered
+    assert "\u2014" not in rendered
+    assert all(line == line.rstrip(" \t") for line in rendered.splitlines())
+
+    parsed = yaml.safe_load(rendered)
+    assert parsed["releaseNotes"] == (
+        f"{EXPECTED_OFFICIAL_COMMUNITY_NOTICE}\n\n"
+        "**What's new:**\n"
+        "- Fixes Core Lightning (CLN v26.06+) setup instructions.\n"
+        "- Automatically detects Core Lightning's default port 9735.\n\n"
+        "- Makes modals fit cleanly on laptop and mobile screens.\n\n"
+        "Full release notes: https://github.com/Tunnelsats/ts-umbrel-app/releases/tag/v3.6.5"
+    )
+
+    # Single-line bullet also puts a newline after **What's new:** so Markdown renders a list
+    single_bullet = promote_module.adapt_release_notes_for_official_store(
+        "- Single bullet fix",
+        version="v3.6.5",
+        repo_url="https://github.com/Tunnelsats/ts-umbrel-app.git/",
+        include_community_notice=False,
+    )
+    assert single_bullet == (
+        "**What's new:**\n"
+        "- Single bullet fix\n\n"
+        "Full release notes: https://github.com/Tunnelsats/ts-umbrel-app/releases/tag/v3.6.5"
+    )
+
+    # Fallback repo URL when repo_url is omitted or blank
+    fallback = promote_module.adapt_release_notes_for_official_store(
+        "Summary change.",
+        version="3.6.5",
+        repo_url="",
+        include_community_notice=False,
+    )
+    assert fallback == (
+        "**What's new:** Summary change.\n\n"
+        "Full release notes: https://github.com/Tunnelsats/ts-umbrel-app/releases/tag/v3.6.5"
+    )
+
+
+def test_adapt_release_notes_is_idempotent(promote_module):
+    for raw in (
+        "Single line summary.",
+        "- Bullet one\n- Bullet two",
+    ):
+        for include_notice in (True, False):
+            first = promote_module.adapt_release_notes_for_official_store(
+                raw,
+                version="3.6.5",
+                repo_url="https://github.com/Tunnelsats/ts-umbrel-app",
+                include_community_notice=include_notice,
+            )
+            second = promote_module.adapt_release_notes_for_official_store(
+                first,
+                version="3.6.5",
+                repo_url="https://github.com/Tunnelsats/ts-umbrel-app",
+                include_community_notice=include_notice,
+            )
+            assert second == first
+
+    # Pre-formatted sections are not duplicated when partially present
+    already_has_notice = f"{EXPECTED_OFFICIAL_COMMUNITY_NOTICE}\n\nSummary fix."
+    adapted_notice = promote_module.adapt_release_notes_for_official_store(
+        already_has_notice,
+        version="3.6.5",
+        include_community_notice=True,
+    )
+    assert adapted_notice.count("before November 27?") == 1
+    assert "**What's new:** Summary fix." in adapted_notice
+    assert adapted_notice.count("Full release notes:") == 1
+
+    already_has_whats_new = "**What's new:**\n- Fix A\n- Fix B"
+    adapted_whats_new = promote_module.adapt_release_notes_for_official_store(
+        already_has_whats_new,
+        version="3.6.5",
+        include_community_notice=True,
+    )
+    assert adapted_whats_new.count("**What's new:**") == 1
+    assert adapted_whats_new.endswith(
+        "Full release notes: https://github.com/Tunnelsats/ts-umbrel-app/releases/tag/v3.6.5"
+    )
+
+    already_has_link = "Summary fix.\n\nFull release notes: https://example.com/releases/tag/v3.6.5"
+    adapted_link = promote_module.adapt_release_notes_for_official_store(
+        already_has_link,
+        version="3.6.5",
+        include_community_notice=False,
+    )
+    assert adapted_link == (
+        "**What's new:** Summary fix.\n\n"
+        "Full release notes: https://example.com/releases/tag/v3.6.5"
+    )
+
+    # Passing include_community_notice=False strips an existing notice cleanly
+    stripped_notice = promote_module.adapt_release_notes_for_official_store(
+        adapted_notice,
+        version="3.6.5",
+        include_community_notice=False,
+    )
+    assert "before November 27?" not in stripped_notice
+    assert stripped_notice == (
+        "**What's new:** Summary fix.\n\n"
+        "Full release notes: https://github.com/Tunnelsats/ts-umbrel-app/releases/tag/v3.6.5"
+    )
+
+
+@pytest.mark.parametrize("empty_notes", ["", "   \n  \t  ", None], ids=["empty", "whitespace", "none"])
+def test_promotion_handles_empty_release_notes_with_and_without_community_notice(
+    promote_module, empty_notes
+):
+    source_manifest = yaml.safe_load(
+        (REPO_ROOT / "tunnelsats-community" / "umbrel-app.yml").read_text(encoding="utf-8")
+    )
+    source_manifest["releaseNotes"] = empty_notes
+
+    rendered_with_notice = promote_module.render_official_manifest(
+        source_manifest,
+        "3.6.5",
+        DEFAULT_SUBMISSION_URL,
+        OFFICIAL_DEFAULT_GALLERY,
+        include_community_notice=True,
+    )
+    assert "releaseNotes: |-\n" in rendered_with_notice
+    parsed_with_notice = yaml.safe_load(rendered_with_notice)
+    assert parsed_with_notice["releaseNotes"] == EXPECTED_OFFICIAL_COMMUNITY_NOTICE
+    assert "**What's new:**" not in parsed_with_notice["releaseNotes"]
+    assert "Full release notes:" not in parsed_with_notice["releaseNotes"]
+
+    rendered_without_notice = promote_module.render_official_manifest(
+        source_manifest,
+        "3.6.5",
+        DEFAULT_SUBMISSION_URL,
+        OFFICIAL_DEFAULT_GALLERY,
+        include_community_notice=False,
+    )
+    assert 'releaseNotes: ""\n' in rendered_without_notice
+    parsed_without_notice = yaml.safe_load(rendered_without_notice)
+    assert parsed_without_notice["releaseNotes"] == ""
+
+
+def test_promotion_fails_closed_on_em_dash_in_manifest_or_compose(tmp_path, promote_module):
+    source_manifest = yaml.safe_load(
+        (REPO_ROOT / "tunnelsats-community" / "umbrel-app.yml").read_text(encoding="utf-8")
+    )
+    source_compose = yaml.safe_load(
+        (REPO_ROOT / "tunnelsats-community" / "docker-compose.yml").read_text(encoding="utf-8")
+    )
+    digest = "sha256:" + ("8" * 64)
+
+    bad_notes_manifest = dict(source_manifest)
+    bad_notes_manifest["releaseNotes"] = "Fix CLN \u2014 better diagnostics"
+    with pytest.raises(ValueError, match=r"U\+2014"):
+        promote_module.render_official_manifest(
+            bad_notes_manifest,
+            "3.6.5",
+            DEFAULT_SUBMISSION_URL,
+            OFFICIAL_DEFAULT_GALLERY,
+        )
+
+    bad_desc_manifest = dict(source_manifest)
+    bad_desc_manifest["description"] = source_manifest["description"] + "\n\nNote \u2014 detail."
+    with pytest.raises(ValueError, match=r"U\+2014"):
+        promote_module.render_official_manifest(
+            bad_desc_manifest,
+            "3.6.5",
+            DEFAULT_SUBMISSION_URL,
+            OFFICIAL_DEFAULT_GALLERY,
+        )
+
+    bad_compose = yaml.safe_load(yaml.safe_dump(source_compose))
+    bad_compose["services"]["tunnelsats-web"]["environment"].append("EXTRA_NOTE=foo \u2014 bar")
+    with pytest.raises(ValueError, match=r"U\+2014"):
+        promote_module.render_official_compose(bad_compose, "3.6.5", digest)
+
+    # CLI must also fail closed without creating target directory
+    bad_source = tmp_path / "em-dash-source"
+    shutil.copytree(REPO_ROOT / "tunnelsats-community", bad_source)
+    manifest_path = bad_source / "umbrel-app.yml"
+    manifest_data = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest_data["releaseNotes"] = "Release note \u2014 forbidden em dash"
+    manifest_path.write_text(yaml.safe_dump(manifest_data, allow_unicode=True), encoding="utf-8")
+    target = tmp_path / "out-em-dash"
+
+    res = subprocess.run(
+        [
+            "python3",
+            str(PROMOTE_SCRIPT_PATH),
+            "--source-dir",
+            str(bad_source),
+            "--target-dir",
+            str(target),
+            "--version",
+            "3.6.5",
+            "--digest",
+            digest,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode != 0
+    assert "U+2014" in res.stderr
+    assert not target.exists()
+
+
+def test_format_literal_block_round_trips_and_avoids_trailing_whitespace(promote_module):
+    assert promote_module._format_literal_block("releaseNotes", "") == 'releaseNotes: ""'
+
+    multi = "Line one\n\n- Bullet A\n- Bullet B"
+    block = promote_module._format_literal_block("releaseNotes", multi)
+    assert block.startswith("releaseNotes: |-\n")
+    assert all(line == line.rstrip(" \t") for line in block.splitlines())
+    assert yaml.safe_load(block + "\n")["releaseNotes"] == multi
+
+    indented = "  Indented first line\nSecond line"
+    indented_block = promote_module._format_literal_block("releaseNotes", indented)
+    assert indented_block.startswith("releaseNotes: |-2\n")
+    assert yaml.safe_load(indented_block + "\n")["releaseNotes"] == indented
 
