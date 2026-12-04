@@ -34,4 +34,3 @@ deploy_to_umbrel*.sh
 test_container.sh
 data/tunnelsats_live.conf
 tunnelsats-community/gallery/source/*
-tunnelsats/gallery/source/*

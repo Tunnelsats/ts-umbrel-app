@@ -28,7 +28,6 @@
 - `server/`: Python backend daemon (`app.py`), WireGuard manager, API endpoints, and system routing hooks.
 - `web/`: Frontend web dashboard for Umbrel.
 - `tunnelsats-community/`: Canonical Community App Store package (`id: tunnelsats-community`, `port: 9741`, `SECURE_MODE=false`, `${APP_DATA_DIR}/../tunnelsats-data:/data`), `docker-compose.yml`, `scripts/verify.sh`, and source of truth for Official Store promotion via `scripts/promote_official_store.py`.
-- `tunnelsats/`: **Temporary conflict-guard stub** (`id: tunnelsats`) retained only until Official Store `v3.6.3` (with the 3-line `releaseNotes` warning and cross-grade recovery banner) merges into `getumbrel/umbrel-apps` so legacy Community users stay protected in `ambiguousAppIds`; remove immediately once Official `v3.6.3` is live.
 - `scripts/`: Development workflows, synchronization (`scripts/sync.sh`), promotion (`scripts/promote_official_store.py`), and packaging tools.
 - `docs/`: Historical implementation and authentication plans.
 

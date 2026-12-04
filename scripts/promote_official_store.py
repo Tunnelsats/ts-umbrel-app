@@ -30,6 +30,7 @@ OFFICIAL_APP_PORT_INTERNAL = "9740"
 STRIPPED_OFFICIAL_ENV_KEYS = frozenset({"UMBREL_APP_ID"})
 
 DEFAULT_SUBMISSION_URL = "https://github.com/getumbrel/umbrel-apps/pull/4919"
+DEFAULT_REPO_URL = "https://github.com/Tunnelsats/ts-umbrel-app"
 DEFAULT_SUBMITTER = "Tunnelsats"
 DEFAULT_OFFICIAL_GALLERY = ["1.webp", "2.webp", "3.webp", "4.webp"]
 COMMUNITY_SETUP_SENTENCE = (
@@ -53,14 +54,21 @@ COMMUNITY_MIGRATION_PARAGRAPH = (
     "⚠️ Migrating from legacy Community TunnelSats: (1) download a .conf backup in the app "
     "as a precaution, (2) uninstall the old TunnelSats app in Umbrel App Store (skip the "
     "in-app Restore step so your subscription and kill switch stay intact), (3) install "
-    "TunnelSats (Community) — your WireGuard subscription restores automatically from "
-    "tunnelsats-data — and re-add any Home Screen widgets. Do not run Official TunnelSats "
+    "TunnelSats (Community) so your WireGuard subscription restores automatically from "
+    "tunnelsats-data, then re-add any Home Screen widgets. Do not run Official TunnelSats "
     "and TunnelSats (Community) simultaneously."
 )
 OFFICIAL_COMMUNITY_MIGRATION_RELEASE_NOTICE = (
-    "Community Store users: Do NOT click Update here (switches to Official Secure Mode). "
-    "Uninstall TunnelSats (skip in-app Restore) and install TunnelSats (Community) — "
-    "your subscription restores automatically. Official Store users: update normally."
+    "🚨 **Installed TunnelSats from the TunnelSats Community App Store before November 27? "
+    "Read this before updating.**\n"
+    "This update replaces your app with the version from the Umbrel App Store, and your "
+    "subscription won't carry over on its own. Until it's set up again, your node stays "
+    "off clearnet (Tor keeps working).\n"
+    "- **To stay with the Community App Store:** don't update. Uninstall TunnelSats "
+    "(skip the in-app Restore step), then install TunnelSats (Community) from the "
+    "TunnelSats Community App Store. Your subscription loads automatically.\n"
+    "- **To switch to the Umbrel App Store version:** update, import your saved "
+    "tunnelsats.conf file in the Subscribe / Import tab, then restart your Umbrel."
 )
 FORBIDDEN_OFFICIAL_DESCRIPTION_TOKENS = (
     "tunnelsats-community",
@@ -188,6 +196,17 @@ def _format_folded_description(description: str) -> str:
     expanded = re.sub(r"\n+", lambda match: "\n" * (len(match.group(0)) + 1), normalized)
     body_lines = [f"  {line}" if line else "" for line in expanded.split("\n")]
     return "description: >-\n" + "\n".join(body_lines)
+
+
+def _format_literal_block(field: str, value: str) -> str:
+    """Format a string as a YAML |- literal block scalar (or "" when empty)."""
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if not normalized:
+        return f'{field}: ""'
+    lines = normalized.split("\n")
+    indicator = "|-2" if lines[0].startswith((" ", "\t")) else "|-"
+    body_lines = [f"  {line}" if line else "" for line in lines]
+    return f"{field}: {indicator}\n" + "\n".join(body_lines)
 
 
 def _format_env_entry(key: str, value: str) -> str:
@@ -396,6 +415,10 @@ def render_official_compose(source_compose: dict[str, Any], version: str, digest
             raise ValueError(f"Generated official docker-compose.yml must strip {stripped_key}")
     if daemon_env.get("SECURE_MODE") != "true":
         raise ValueError("Generated tunnelsats-daemon SECURE_MODE must be hard-pinned to 'true'")
+    if "\u2014" in rendered:
+        raise ValueError(
+            "Generated official docker-compose.yml must not contain em dashes (U+2014)"
+        )
     return rendered
 
 
@@ -484,17 +507,55 @@ def adapt_description_for_official_store(description: str) -> str:
 
 
 def adapt_release_notes_for_official_store(
-    release_notes: str, *, include_community_notice: bool = True
+    release_notes: str,
+    *,
+    version: str | None = None,
+    repo_url: str | None = None,
+    include_community_notice: bool = True,
 ) -> str:
-    """Front-load the concise 3-line Community Store cross-grade warning in Official releaseNotes."""
-    cleaned = " ".join(release_notes.replace("\r\n", "\n").replace("\r", "\n").split())
-    if not include_community_notice:
-        return cleaned
-    if cleaned.startswith(OFFICIAL_COMMUNITY_MIGRATION_RELEASE_NOTICE):
-        return cleaned
-    if cleaned:
-        return f"{OFFICIAL_COMMUNITY_MIGRATION_RELEASE_NOTICE} {cleaned}"
-    return OFFICIAL_COMMUNITY_MIGRATION_RELEASE_NOTICE
+    """Format Official Store releaseNotes with the pre-Nov-27 notice, What's new, and release link."""
+    normalized = release_notes.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "\n".join(line.rstrip() for line in normalized.split("\n"))
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+    body = cleaned
+    if body.startswith(OFFICIAL_COMMUNITY_MIGRATION_RELEASE_NOTICE):
+        body = body[len(OFFICIAL_COMMUNITY_MIGRATION_RELEASE_NOTICE) :].strip()
+
+    sections: list[str] = []
+    if include_community_notice:
+        sections.append(OFFICIAL_COMMUNITY_MIGRATION_RELEASE_NOTICE)
+
+    if body:
+        has_whats_new = bool(re.search(r"(?m)^\*\*What's new:\*\*", body))
+        full_notes_re = re.compile(r"(?m)^Full release notes:\s*\S+.*$")
+        has_full_notes = bool(full_notes_re.search(body))
+
+        if not has_whats_new:
+            content_without_footer = full_notes_re.sub("", body).strip()
+            if content_without_footer:
+                is_block = ("\n" in content_without_footer) or bool(
+                    re.match(r"^(?:[-*+]\s|\d+[.)]\s|#|>)", content_without_footer)
+                )
+                if is_block:
+                    body = f"**What's new:**\n{body}"
+                else:
+                    body = f"**What's new:** {body}"
+
+        sections.append(body)
+
+        if version is not None and not has_full_notes:
+            clean_version = normalize_version(version)
+            effective_repo = (repo_url or "").strip().rstrip("/")
+            if effective_repo.endswith(".git"):
+                effective_repo = effective_repo[:-4].rstrip("/")
+            if not effective_repo:
+                effective_repo = DEFAULT_REPO_URL
+            sections.append(
+                f"Full release notes: {effective_repo}/releases/tag/v{clean_version}"
+            )
+
+    return "\n\n".join(sections)
 
 
 def render_official_manifest(
@@ -509,8 +570,12 @@ def render_official_manifest(
 
     tagline = str(source_manifest["tagline"]).strip().rstrip(".")
     description = adapt_description_for_official_store(str(source_manifest["description"]))
+    raw_release_notes = source_manifest.get("releaseNotes")
+    raw_repo = source_manifest.get("repo")
     release_notes = adapt_release_notes_for_official_store(
-        str(source_manifest.get("releaseNotes", "")),
+        "" if raw_release_notes is None else str(raw_release_notes),
+        version=version,
+        repo_url=None if raw_repo is None else str(raw_repo),
         include_community_notice=include_community_notice,
     )
     default_username = str(source_manifest.get("defaultUsername", ""))
@@ -538,7 +603,7 @@ def render_official_manifest(
         f"version: {json.dumps(version, ensure_ascii=False)}",
         f"tagline: {_yaml_scalar_line(tagline)}",
         _format_folded_description(description),
-        f"releaseNotes: {json.dumps(release_notes, ensure_ascii=False)}",
+        _format_literal_block("releaseNotes", release_notes),
         "",
         f"developer: {_yaml_scalar_line(source_manifest['developer'])}",
         f"website: {source_manifest['website']}",
@@ -610,6 +675,10 @@ def render_official_manifest(
         raise ValueError("Generated official umbrel-app.yml widgets failed round-trip check")
     if list(parsed.keys())[-2:] != ["submitter", "submission"]:
         raise ValueError("Generated official umbrel-app.yml must end with submitter and submission")
+    if "\u2014" in rendered:
+        raise ValueError(
+            "Generated official umbrel-app.yml must not contain em dashes (U+2014)"
+        )
     return rendered
 
 

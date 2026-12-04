@@ -14,7 +14,7 @@ description: >-
   ⚠️ Before uninstalling an active setup, open Uninstall in the app and follow its steps. They undo your node config changes and lift the kill switch. If you skip them after activating a subscription, your node stays off clearnet until you restart your Umbrel. On the Community App Store, your WireGuard config is kept in persistent storage (tunnelsats-data) across uninstalls; download a backup in the app if you plan to move to the Official Umbrel App Store or another node.
 
 
-  ⚠️ Migrating from legacy Community TunnelSats: (1) download a .conf backup in the app as a precaution, (2) uninstall the old TunnelSats app in Umbrel App Store (skip the in-app Restore step so your subscription and kill switch stay intact), (3) install TunnelSats (Community) — your WireGuard subscription restores automatically from tunnelsats-data — and re-add any Home Screen widgets. Do not run Official TunnelSats and TunnelSats (Community) simultaneously.
+  ⚠️ Migrating from legacy Community TunnelSats: (1) download a .conf backup in the app as a precaution, (2) uninstall the old TunnelSats app in Umbrel App Store (skip the in-app Restore step so your subscription and kill switch stay intact), (3) install TunnelSats (Community) so your WireGuard subscription restores automatically from tunnelsats-data, then re-add any Home Screen widgets. Do not run Official TunnelSats and TunnelSats (Community) simultaneously.
 
 
   TunnelSats connects your Umbrel to a TunnelSats server over WireGuard and sends only your Lightning node's traffic through it. Other nodes reach you on the server's public IP address, so you get the speed and reliability of clearnet without revealing your home IP. The rest of your Umbrel's traffic is not touched.

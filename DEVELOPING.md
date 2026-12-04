@@ -8,7 +8,6 @@ This document explains the repository structure, dual-store architecture, and re
 | :--- | :--- |
 | `/` (Root) | Primary development workspace and source code (`server/`, `web/`, `scripts/`, `k3s/`). |
 | `tunnelsats-community/` | **Canonical Community Store Package** (`id: tunnelsats-community`, manifests, icons, gallery, `scripts/verify.sh`) and source of truth for Official Store promotion. |
-| `tunnelsats/` | **Temporary Conflict-Guard Stub** (`id: tunnelsats`). Kept only until Official Store `v3.6.3` merges into `getumbrel/umbrel-apps` (see [Temporary Conflict-Guard Stub](#temporary-tunnelsats-conflict-guard-stub)). |
 | `scripts/` | Tooling for node hot-sync, official store promotion, version bumping, diagnostics, and persistence testing. |
 | `../umbrel-apps/tunnelsats/` | **External Monorepo Target** for Official Umbrel App Store submissions (`getumbrel/umbrel-apps`). |
 
@@ -45,7 +44,7 @@ Understanding three umbrelOS 2.x (`umbreld`) rules prevents store shadowing, dea
 2. **`lan-ingress` Port-Conflict Drop Rule (`lan-ingress.ts`)**:
    - Store validation does not block two apps from declaring the same manifest `port`, but at runtime `removeConflictingAppRoutes()` silently drops the second running app's entire LAN ingress route and `ensureAppLoopbackServer()` fails to bind the same loopback port twice.
    - Community uses `port: 9741` while Official owns `port: 9739` so both packages can coexist in catalogs and installs without dropping LAN ingress. (Internal `APP_PORT: "9740"` binds per-container on the bridge network and does not conflict.)
-3. **`container_name` Proxy-Hijack Trap (`app.ts`, `lan-ingress.ts`) — NEVER Re-Add Hardcoded `container_name`**:
+3. **`container_name` Proxy-Hijack Trap (`app.ts`, `lan-ingress.ts`): NEVER Re-Add Hardcoded `container_name`**:
    - umbrelOS `patchComposeFile()` only injects `container_name: ${appId}_${serviceName}_1` when `container_name` is omitted from `docker-compose.yml`.
    - At proxy time, `resolveAppTarget()` calls `docker.getContainer(host).inspect()` **before** filtering by `com.docker.compose.project=${appId}`. If Community hardcoded `container_name: tunnelsats-web`, an Official `tunnelsats` gateway resolving `tunnelsats-web` would connect directly to the Community container and proxy Official traffic into Community!
    - Both manifests therefore **omit `container_name`** and target their project-prefixed web container (`APP_HOST: tunnelsats-community_tunnelsats-web_1` vs `tunnelsats_tunnelsats-web_1`). Widget manifests keep the Compose service key (`tunnelsats-web:9740/...`), because `umbreld` resolves widget hosts per app via `compose.services['tunnelsats-web'].container_name`.
@@ -59,16 +58,7 @@ Understanding three umbrelOS 2.x (`umbreld`) rules prevents store shadowing, dea
 - **Source**: `tunnelsats-community/umbrel-app.yml` + `tunnelsats-community/docker-compose.yml` (validates `id == "tunnelsats-community"`).
 - **Target**: `${UMBREL_APPS_DIR}/tunnelsats/` with `id: tunnelsats`, `name: TunnelSats`, `port: 9739`, `APP_HOST: tunnelsats_tunnelsats-web_1`, `APP_PORT: "9740"`, `SECURE_MODE=true`, and `${APP_DATA_DIR}/data:/data`.
 - **Sanitization**: Strips `UMBREL_APP_ID`, `container_name`, `/var/run/docker.sock`, `NET_RAW`, `apparmor:unconfined`, `migration_source`, and Community-only migration copy from the Official description, pins multi-arch `sha256` image digests, and injects `storage.dataRoot: data`.
-- **Release Notes Guard**: Front-loads a concise 3-line notice in Official `releaseNotes` warning legacy Community Store users not to click Official Update (umbrelOS's Updates card displays the first 3 lines next to the Update button). For future Official promotions after the transition window, pass `--no-community-notice` to `scripts/promote_official_store.py` to omit this front-loaded notice.
-
-### Temporary `tunnelsats/` Conflict-Guard Stub
-
-This repository temporarily retains a minimal `tunnelsats/` conflict-guard stub alongside `tunnelsats-community/` until Official Store **`v3.6.3`** (which ships both the 3-line `releaseNotes` warning and the in-app cross-grade recovery banner) is merged into `getumbrel/umbrel-apps`:
-- **Why it stays temporarily**: umbrelOS checks `availableVersion !== installedVersion` (not semver `>`). Removing `tunnelsats/` from `Tunnelsats/ts-umbrel-app` while Official Store is still on `3.6.0` would immediately clear `ambiguousAppIds` and show an **Update** badge to Community `3.6.2`/`3.6.1`/`3.5.x` users—silently cross-grading and downgrading them to Official `3.6.0` (`SECURE_MODE=true`, empty `/data`, no recovery banner). Keeping `tunnelsats/` in the Community repo intentionally keeps legacy `tunnelsats` locked in `ambiguousAppIds` until Official `v3.6.3` is live.
-- **Exact cleanup step once Official `v3.6.3` is merged into `getumbrel/umbrel-apps`**:
-  1. Confirm `getumbrel/umbrel-apps` `master` serves `tunnelsats` version `3.6.3` (with the 3-line warning and in-app recovery banner).
-  2. Delete the temporary stub directory (`git rm -r tunnelsats/`) and remove any stub-only `.gitignore` entry or stub-preservation test assertions in `ts-umbrel-app`.
-  3. Run `pytest server/tests/`, open a cleanup PR, and merge to `master`.
+- **Release Notes Formatting (`releaseNotes: |-`)**: Renders a multi-line YAML literal block scalar that front-loads the pre-Nov-27 Community Store cross-grade warning by default, formats the release summary or bullet list under `**What's new:**`, and appends `Full release notes: <repo>/releases/tag/v<version>`. Pass `--no-community-notice` to `scripts/promote_official_store.py` once the transition window closes to omit the pre-Nov-27 notice while keeping `**What's new:**` and the GitHub release link.
 
 ---
 
@@ -95,7 +85,7 @@ This repository temporarily retains a minimal `tunnelsats/` conflict-guard stub 
 To test code changes directly on a physical or virtual Umbrel node without building Docker images:
 
 ### 1. Configure Credentials (`.env.local`)
-Create `.env.local` in the root of the repository (**never commit passwords or credentials — `.env.local` is gitignored**):
+Create `.env.local` in the root of the repository (**never commit passwords or credentials; `.env.local` is gitignored**):
 ```env
 UMBREL_HOST=umbrel.local
 UMBREL_PASSWORD=your_umbrel_password
@@ -201,7 +191,7 @@ npm run promote -- --dry-run
 **The `promote` automation executes the following sequence:**
 - **Discovery & Digest Lookup**: Extracts the version from `tunnelsats-community/umbrel-app.yml` and fetches the published multi-arch `sha256` manifest index digest from Docker Hub (`docker buildx imagetools inspect` with Docker Hub v2 API fallback). Aborts without touching the target repo if lookup fails.
 - **Structural Validation & Staging (`scripts/promote_official_store.py`)**: Parses source `tunnelsats-community/docker-compose.yml` and `tunnelsats-community/umbrel-app.yml` with PyYAML, fails closed on unexpected structural drift, renders Official Store manifests (`id: tunnelsats`, `name: TunnelSats`, `port: 9739`) into a temporary staging directory, and verifies both generated files round-trip cleanly with `yaml.safe_load` before syncing.
-- **Manifest Parity (`umbrel-app.yml`)**: Maps `id: tunnelsats-community` -> `id: tunnelsats`, `name: TunnelSats (Community)` -> `name: TunnelSats`, `port: 9741` -> `port: 9739`, injects `storage.dataRoot: data`, preserves user-facing `releaseNotes` (with the front-loaded 3-line Community-store guard notice by default; opt out via `--no-community-notice` on `scripts/promote_official_store.py` once the transition window closes), strips Community Store `icon:` and Community-only migration copy, preserves existing official local `gallery:` entries from `${UMBREL_APPS_DIR}/tunnelsats/umbrel-app.yml` (falling back to `["1.webp", "2.webp", "3.webp", "4.webp"]`), preserves `widgets` verbatim, and places `submitter: Tunnelsats` and `submission: <SUBMISSION_URL>` at the bottom.
+- **Manifest Parity (`umbrel-app.yml`)**: Maps `id: tunnelsats-community` -> `id: tunnelsats`, `name: TunnelSats (Community)` -> `name: TunnelSats`, `port: 9741` -> `port: 9739`, injects `storage.dataRoot: data`, formats multi-line `releaseNotes: |-` (front-loading the pre-Nov-27 Community Store guard notice by default, formatting the summary or bullets under `**What's new:**`, and appending `Full release notes: <repo>/releases/tag/v<version>`; opt out of the notice via `--no-community-notice` on `scripts/promote_official_store.py` once the transition window closes), strips Community Store `icon:` and Community-only migration copy, preserves existing official local `gallery:` entries from `${UMBREL_APPS_DIR}/tunnelsats/umbrel-app.yml` (falling back to `["1.webp", "2.webp", "3.webp", "4.webp"]`), preserves `widgets` verbatim, and places `submitter: Tunnelsats` and `submission: <SUBMISSION_URL>` at the bottom.
 - **Two-Service Official Hardening (`docker-compose.yml`)**: Removes top-level `version:`, sets `app_proxy` to `APP_HOST: tunnelsats_tunnelsats-web_1` without `PROXY_AUTH_ADD`, digest-pins both service images, strips `UMBREL_APP_ID`, `container_name`, `NET_RAW`, `apparmor:unconfined`, `migration_source`, and `docker.sock`, hard-pins `SECURE_MODE=true`, rewrites `/data` to `${APP_DATA_DIR}/data:/data`, mounts `lnd` and `cln` read-only, and writes 0-byte `data/.gitkeep` and `runtime/.gitkeep`.
 - **Atomic Target Sync**: Only after validation succeeds does `sync.sh` run `rsync -av --delete` from the staging directory into `${UMBREL_APPS_DIR}/tunnelsats/`.
 
