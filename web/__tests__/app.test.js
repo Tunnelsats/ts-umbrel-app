@@ -150,8 +150,10 @@ function isSemverAtLeast(actual, minimum) {
 function assertLockfilePatchedTransitives(pkgLock, label) {
     const packages = pkgLock?.packages || {};
     const minimumPatchedVersions = {
-        minimatch: '11.0.1', // GHSA-g3hv-75wg-m249
-        glob: '14.0.2',      // GHSA-3g3m-2fjr-6pw4
+        minimatch: '11.0.1',    // GHSA-g3hv-75wg-m249
+        glob: '14.0.2',         // GHSA-3g3m-2fjr-6pw4
+        'cross-spawn': '7.1.0', // GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh
+        ws: '8.23.0',           // GHSA-37g9-w4hg-h9qr
     };
 
     for (const [pkgName, minVersion] of Object.entries(minimumPatchedVersions)) {
@@ -194,7 +196,7 @@ function assertLockfilePatchedTransitives(pkgLock, label) {
 }
 
 describe('NPM Lockfile Security & Registry Hygiene Contracts', () => {
-    test('root and web package-lock.json resolve patched minimatch/glob versions and public npm registry URLs', () => {
+    test('root and web package-lock.json resolve patched minimatch/glob/cross-spawn/ws versions and public npm registry URLs', () => {
         const repoRoot = path.resolve(__dirname, '../..');
         const rootLock = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package-lock.json'), 'utf8'));
         const webLock = JSON.parse(fs.readFileSync(path.join(repoRoot, 'web', 'package-lock.json'), 'utf8'));
@@ -213,6 +215,14 @@ describe('NPM Lockfile Security & Registry Hygiene Contracts', () => {
                 'node_modules/glob': {
                     version: '14.0.6',
                     resolved: 'https://registry.npmjs.org/glob/-/glob-14.0.6.tgz',
+                },
+                'node_modules/cross-spawn': {
+                    version: '7.1.2',
+                    resolved: 'https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz',
+                },
+                'node_modules/ws': {
+                    version: '8.23.1',
+                    resolved: 'https://registry.npmjs.org/ws/-/ws-8.23.1.tgz',
                 },
             },
         };
@@ -245,6 +255,36 @@ describe('NPM Lockfile Security & Registry Hygiene Contracts', () => {
                     },
                 },
                 'unpatched-glob'
+            )
+        ).toThrow();
+
+        expect(() =>
+            assertLockfilePatchedTransitives(
+                {
+                    packages: {
+                        ...validLock.packages,
+                        'node_modules/cross-spawn': {
+                            version: '7.0.6',
+                            resolved: 'https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz',
+                        },
+                    },
+                },
+                'unpatched-cross-spawn'
+            )
+        ).toThrow();
+
+        expect(() =>
+            assertLockfilePatchedTransitives(
+                {
+                    packages: {
+                        ...validLock.packages,
+                        'node_modules/ws': {
+                            version: '8.22.2',
+                            resolved: 'https://registry.npmjs.org/ws/-/ws-8.22.2.tgz',
+                        },
+                    },
+                },
+                'unpatched-ws'
             )
         ).toThrow();
 
