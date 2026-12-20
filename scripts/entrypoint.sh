@@ -20,6 +20,7 @@ CLN_DATA_DIR="${CLN_DATA_DIR:-/lightning-data/cln}"
 TUNNELSATS_META_PATH="${TUNNELSATS_META_PATH:-/data/tunnelsats-meta.json}"
 DOCKER_NETWORK_NAME="docker-tunnelsats"
 DOCKER_NETWORK_SUBNET="10.9.9.0/25"
+STANDARD_MODE_TARGET_IP="10.9.9.9"
 DOCKER_TARGET_IP="10.9.9.9"
 UMBREL_LND_IP="${UMBREL_LND_IP:-10.21.21.9}"
 export UMBREL_CLN_IP="${UMBREL_CLN_IP:-10.21.21.96}"
@@ -41,7 +42,7 @@ K3S_NON_TARGET_RULE_MARKER="tunnelsats-k3s-non-target"
 K3S_NON_TARGET_FWMARK="0xca6d"
 K3S_NON_TARGET_FWMARK_MASK="0xffffffff"
 LN_TARGET_PORT="9735" # Default to LND, will be updated in detect_lightning_container
-RECONCILE_INTERVAL=30
+RECONCILE_INTERVAL="${RECONCILE_INTERVAL:-30}"
 RECONCILE_CYCLE_TIMEOUT="${RECONCILE_CYCLE_TIMEOUT:-55}"
 DOCKER_API_CONNECT_TIMEOUT="${DOCKER_API_CONNECT_TIMEOUT:-5}"
 DOCKER_API_MAX_TIME="${DOCKER_API_MAX_TIME:-10}"
@@ -247,6 +248,8 @@ K3S_DNS_PROXY_PID=""
 
 API_PID=""
 LAST_RECONCILE_EPOCH=0
+LAST_RECONCILE_FAILED="false"
+LAST_FAILED_WG_CFG_SIG=""
 
 TARGET_CONTAINER_ID=""
 TARGET_CONTAINER_NAME=""
@@ -3324,6 +3327,7 @@ detect_lightning_container() {
     fi
 
     if [[ "${SECURE_MODE}" == "true" ]]; then
+        DOCKER_TARGET_IP=""
         local lnd_ok=0
         local cln_ok=0
         local cln_port
@@ -6077,10 +6081,16 @@ remove_source_blackhole_rule() {
     local escaped_source="${source_prefix//./\\.}"
     local displayed_source="${escaped_source}"
     local exact_pattern
+    local attempt=0
+    local max_attempts=10
 
     [[ "${source_prefix}" == */* ]] || displayed_source+="(/32)?"
     exact_pattern="^${preference}:[[:space:]]+from[[:space:]]+${displayed_source}[[:space:]]+blackhole[[:space:]]*$"
     ip rule del from "${source_prefix}" blackhole pref "${preference}" >/dev/null 2>&1 || true
+    while ip rule show pref "${preference}" 2>/dev/null | grep -qE "${exact_pattern}" && [ "${attempt}" -lt "${max_attempts}" ]; do
+        ip rule del from "${source_prefix}" blackhole pref "${preference}" >/dev/null 2>&1 || break
+        attempt=$((attempt + 1))
+    done
     if ip rule show pref "${preference}" 2>/dev/null | grep -qE "${exact_pattern}"; then
         LAST_ERROR="Failed to release reconciliation kill switch for ${source_prefix}"
         return 1
@@ -9744,6 +9754,179 @@ k3s_candidate_pod_guards_are_synced() {
     return 0
 }
 
+standard_mode_bridge_route_is_active() {
+    [[ "${K3S_MODE}" == "true" ]] && return 1
+    local escaped_subnet="${DOCKER_NETWORK_SUBNET//./\\.}"
+    local route_line
+    while IFS= read -r route_line; do
+        [ -n "${route_line}" ] || continue
+        if [[ "${route_line}" =~ ^${escaped_subnet}([[:space:]]|$) ]] && \
+           ! [[ "${route_line}" =~ (^|[[:space:]])linkdown([[:space:]]|$) ]]; then
+            return 0
+        fi
+    done < <(ip route show 2>/dev/null || true)
+    return 1
+}
+
+standard_mode_blackhole_rules_present() {
+    [[ "${K3S_MODE}" == "true" ]] && return 1
+    local escaped_subnet="${DOCKER_NETWORK_SUBNET//./\\.}"
+    local escaped_target="${STANDARD_MODE_TARGET_IP//./\\.}"
+    ip rule show 2>/dev/null | grep -qE \
+        "^[0-9]+:[[:space:]]+from[[:space:]]+(${escaped_subnet}|${escaped_target}(/32)?)[[:space:]]+blackhole([[:space:]]|$)"
+}
+
+standard_mode_remnants_present() {
+    [[ "${K3S_MODE}" == "true" ]] && return 1
+    if standard_mode_bridge_route_is_active || standard_mode_blackhole_rules_present; then
+        return 0
+    fi
+    local bridge_gw="${DOCKER_NETWORK_SUBNET%.*}.1"
+    local escaped_subnet="${DOCKER_NETWORK_SUBNET//./\\.}"
+    local escaped_target="${STANDARD_MODE_TARGET_IP//./\\.}"
+    local escaped_gw="${bridge_gw//./\\.}"
+    local remnant_re="(^|[^0-9.])(${escaped_subnet}|${escaped_target}(/32)?|${escaped_gw}(/[0-9]+)?)([^0-9.]|$)"
+    if ip rule show 2>/dev/null | grep -qE "${remnant_re}"; then
+        return 0
+    fi
+    if ip route show 2>/dev/null | grep -qE "${remnant_re}"; then
+        return 0
+    fi
+    return 1
+}
+
+standard_mode_tunnel_rules_active() {
+    [[ "${K3S_MODE}" == "true" ]] && return 1
+    standard_mode_bridge_route_is_active || return 1
+
+    local bridge_gw="${DOCKER_NETWORK_SUBNET%.*}.1"
+    local escaped_subnet="${DOCKER_NETWORK_SUBNET//./\\.}"
+    local escaped_target="${STANDARD_MODE_TARGET_IP//./\\.}"
+    local escaped_gw="${bridge_gw//./\\.}"
+    local all_rules
+    all_rules="$(ip rule show 2>/dev/null || true)"
+
+    if ! printf '%s\n' "${all_rules}" | grep -qE \
+        "^[0-9]+:[[:space:]]+from[[:space:]]+(${escaped_subnet}|${escaped_target}(/32)?|${escaped_gw}(/32)?)[[:space:]]+(lookup|table)[[:space:]]+51820([[:space:]]|$)"; then
+        return 1
+    fi
+
+    if printf '%s\n' "${all_rules}" | grep -qE \
+        "^${KILL_SWITCH_PREF}:[[:space:]]+from[[:space:]]+(${escaped_subnet}|${escaped_target}(/32)?)[[:space:]]+blackhole([[:space:]]|$)"; then
+        return 1
+    fi
+
+    if ! iptables -t nat -S POSTROUTING 2>/dev/null | grep -F -- "-s ${DOCKER_NETWORK_SUBNET}" | grep -qF -- "tunnelsats-masq"; then
+        return 1
+    fi
+
+    return 0
+}
+
+cleanup_standard_mode_remnant_rules() {
+    local keep_tunnel="${1:-false}"
+    [[ "${K3S_MODE}" == "true" ]] && return 0
+
+    local bridge_gw="${DOCKER_NETWORK_SUBNET%.*}.1"
+    local escaped_subnet="${DOCKER_NETWORK_SUBNET//./\\.}"
+    local escaped_target="${STANDARD_MODE_TARGET_IP//./\\.}"
+    local escaped_gw="${bridge_gw//./\\.}"
+    local max_attempts=10
+    local attempt=0
+    local rule_line=""
+
+    # Remove Standard Mode subnet local bypass (pref 32500)
+    ip rule del from "${DOCKER_NETWORK_SUBNET}" to "${DOCKER_NETWORK_SUBNET}" table main pref 32500 >/dev/null 2>&1 || true
+    attempt=0
+    while ip rule show pref 32500 2>/dev/null | grep -qE "^32500:[[:space:]]+from[[:space:]]+${escaped_subnet}[[:space:]]+to[[:space:]]+${escaped_subnet}[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$)" && [ "${attempt}" -lt "${max_attempts}" ]; do
+        ip rule del from "${DOCKER_NETWORK_SUBNET}" to "${DOCKER_NETWORK_SUBNET}" table main pref 32500 >/dev/null 2>&1 || break
+        attempt=$((attempt + 1))
+    done
+
+    # Remove Standard Mode bridge gateway tunnel rule (pref 32763 and any table 51820)
+    ip rule del from "${bridge_gw}" table 51820 pref 32763 >/dev/null 2>&1 || true
+    attempt=0
+    while ip rule show 2>/dev/null | grep -qE "^[0-9]+:[[:space:]]+from[[:space:]]+${escaped_gw}(/32)?[[:space:]]+(lookup|table)[[:space:]]+51820([[:space:]]|$)" && [ "${attempt}" -lt "${max_attempts}" ]; do
+        if ip rule show pref 32763 2>/dev/null | grep -qE "^32763:[[:space:]]+from[[:space:]]+${escaped_gw}(/32)?[[:space:]]+(lookup|table)[[:space:]]+51820([[:space:]]|$)"; then
+            ip rule del from "${bridge_gw}" table 51820 pref 32763 >/dev/null 2>&1 || break
+        else
+            ip rule del from "${bridge_gw}" table 51820 >/dev/null 2>&1 || break
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    # Remove Standard Mode static target IP (10.9.9.9) local bypass rules (pref 32500)
+    ip rule del from "${STANDARD_MODE_TARGET_IP}" to "${DOCKER_NETWORK_SUBNET}" table main pref 32500 >/dev/null 2>&1 || true
+    attempt=0
+    while [ "${attempt}" -lt "${max_attempts}" ]; do
+        rule_line="$(ip rule show pref 32500 2>/dev/null | grep -E "^32500:[[:space:]]+from[[:space:]]+${escaped_target}(/32)?[[:space:]]+to[[:space:]]+[^[:space:]]+[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$)" | head -n 1 || true)"
+        [ -n "${rule_line}" ] || break
+        if [[ "${rule_line}" =~ ^32500:[[:space:]]+from[[:space:]]+${escaped_target}(/32)?[[:space:]]+to[[:space:]]+([^[:space:]]+)[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$) ]]; then
+            ip rule del from "${STANDARD_MODE_TARGET_IP}" to "${BASH_REMATCH[2]}" table main pref 32500 >/dev/null 2>&1 \
+                || delete_policy_rule_line "${rule_line}" \
+                || break
+        else
+            delete_policy_rule_line "${rule_line}" || break
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    # Remove Standard Mode static target IP (10.9.9.9) table 51820 rules
+    ip rule del from "${STANDARD_MODE_TARGET_IP}" table 51820 pref 32764 >/dev/null 2>&1 || true
+    attempt=0
+    while ip rule show 2>/dev/null | grep -qE "^[0-9]+:[[:space:]]+from[[:space:]]+${escaped_target}(/32)?[[:space:]]+(lookup|table)[[:space:]]+51820([[:space:]]|$)" && [ "${attempt}" -lt "${max_attempts}" ]; do
+        if ip rule show pref 32764 2>/dev/null | grep -qE "^32764:[[:space:]]+from[[:space:]]+${escaped_target}(/32)?[[:space:]]+(lookup|table)[[:space:]]+51820([[:space:]]|$)"; then
+            ip rule del from "${STANDARD_MODE_TARGET_IP}" table 51820 pref 32764 >/dev/null 2>&1 || break
+        else
+            ip rule del from "${STANDARD_MODE_TARGET_IP}" table 51820 >/dev/null 2>&1 || break
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    # Remove Standard Mode subnet (10.9.9.0/25) table 51820 rules
+    attempt=0
+    while ip rule show 2>/dev/null | grep -qE "^[0-9]+:[[:space:]]+from[[:space:]]+${escaped_subnet}[[:space:]]+(lookup|table)[[:space:]]+51820([[:space:]]|$)" && [ "${attempt}" -lt "${max_attempts}" ]; do
+        ip rule del from "${DOCKER_NETWORK_SUBNET}" table 51820 >/dev/null 2>&1 \
+            || ip rule del from "${DOCKER_NETWORK_SUBNET}" table 51820 pref 32764 >/dev/null 2>&1 \
+            || break
+        attempt=$((attempt + 1))
+    done
+
+    if [ "${keep_tunnel}" = false ]; then
+        remove_rpc_bypass_rules_for_source "${STANDARD_MODE_TARGET_IP}"
+        remove_source_blackhole_rule "${DOCKER_NETWORK_SUBNET}" "${KILL_SWITCH_PREF}" || true
+        remove_source_blackhole_rule "${DOCKER_NETWORK_SUBNET}" "32765" || true
+        remove_source_blackhole_rule "${STANDARD_MODE_TARGET_IP}" "${KILL_SWITCH_PREF}" || true
+        remove_source_blackhole_rule "${STANDARD_MODE_TARGET_IP}" "32765" || true
+    else
+        prune_unguarded_rpc_bypass_rules_for_source "${STANDARD_MODE_TARGET_IP}"
+    fi
+}
+
+verify_standard_mode_remnant_rules_cleared() {
+    [[ "${K3S_MODE}" == "true" ]] && return 0
+
+    local bridge_gw="${DOCKER_NETWORK_SUBNET%.*}.1"
+    local escaped_subnet="${DOCKER_NETWORK_SUBNET//./\\.}"
+    local escaped_target="${STANDARD_MODE_TARGET_IP//./\\.}"
+    local escaped_gw="${bridge_gw//./\\.}"
+
+    remove_source_blackhole_rule "${DOCKER_NETWORK_SUBNET}" "${KILL_SWITCH_PREF}" || return 1
+    remove_source_blackhole_rule "${DOCKER_NETWORK_SUBNET}" "32765" || return 1
+    remove_source_blackhole_rule "${STANDARD_MODE_TARGET_IP}" "${KILL_SWITCH_PREF}" || return 1
+    remove_source_blackhole_rule "${STANDARD_MODE_TARGET_IP}" "32765" || return 1
+
+    local all_rules
+    all_rules="$(ip rule show 2>/dev/null || true)"
+    if ip rule show pref 32500 2>/dev/null | grep -qE "^32500:[[:space:]]+from[[:space:]]+(${escaped_subnet}|${escaped_target}(/32)?)([[:space:]]|$)" || \
+       ip rule show pref 32763 2>/dev/null | grep -qE "^32763:[[:space:]]+from[[:space:]]+${escaped_gw}(/32)?([[:space:]]|$)" || \
+       printf '%s\n' "${all_rules}" | grep -qE "^[0-9]+:[[:space:]]+from[[:space:]]+(${escaped_subnet}|${escaped_target}(/32)?|${escaped_gw}(/32)?)[[:space:]]+((lookup|table)[[:space:]]+51820|blackhole)([[:space:]]|$)"; then
+        LAST_ERROR="Failed to remove Docker bridge IPv4 policy rules for ${DOCKER_NETWORK_SUBNET}"
+        return 1
+    fi
+    return 0
+}
+
 ipv4_rules_are_synced() {
     if ! fail_closed_policy_prerequisites_are_synced; then
         return 1
@@ -9754,6 +9937,14 @@ ipv4_rules_are_synced() {
 
     if [[ "${K3S_MODE}" == "true" ]] || [[ "${SECURE_MODE}" == "true" ]]; then
         if [[ "${SECURE_MODE}" == "true" ]]; then
+            if standard_mode_tunnel_rules_active; then
+                log WARN "rules_are_synced: SecureMode detected active Standard Mode dataplane on ${DOCKER_NETWORK_SUBNET}"
+                return 1
+            fi
+            if standard_mode_bridge_route_is_active; then
+                log WARN "rules_are_synced: SecureMode detected active legacy ${DOCKER_NETWORK_NAME} bridge (${DOCKER_NETWORK_SUBNET})"
+                return 1
+            fi
             if ! normalize_rpc_bypass_ports; then
                 log WARN "rules_are_synced: ${LAST_ERROR}"
                 return 1
@@ -10180,14 +10371,18 @@ cleanup_dataplane() {
         # unconditionally to prevent stale rules across mode toggles.
         for cleanup_ip in "${DOCKER_TARGET_IP:-}" "${UMBREL_LND_IP}" "${UMBREL_CLN_IP}"; do
             [ -n "${cleanup_ip}" ] || continue
+            if [[ "${SECURE_MODE}" == "true" ]] && [ "${keep_tunnel}" = true ] && \
+               [ "${cleanup_ip}" = "${STANDARD_MODE_TARGET_IP}" ]; then
+                continue
+            fi
             local cleanup_subnet
             cleanup_subnet=$(get_target_subnet "${cleanup_ip}")
             ip rule del from "${cleanup_ip}" to "${cleanup_subnet}" table main pref 32500 >/dev/null 2>&1 || true
             ip rule del from "${cleanup_ip}" table 51820 pref 32764 >/dev/null 2>&1 || true
             if [ "${keep_tunnel}" = false ]; then
                 remove_rpc_bypass_rules_for_source "${cleanup_ip}"
-                ip rule del from "${cleanup_ip}" blackhole pref "${KILL_SWITCH_PREF}" >/dev/null 2>&1 || true
-                ip rule del from "${cleanup_ip}" blackhole pref 32765 >/dev/null 2>&1 || true
+                remove_source_blackhole_rule "${cleanup_ip}" "${KILL_SWITCH_PREF}" || true
+                remove_source_blackhole_rule "${cleanup_ip}" "32765" || true
             else
                 prune_unguarded_rpc_bypass_rules_for_source "${cleanup_ip}"
             fi
@@ -10221,24 +10416,8 @@ cleanup_dataplane() {
             persist_managed_docker_policy_state || log WARN "${LAST_ERROR}"
         fi
 
-        if [[ "${SECURE_MODE}" != "true" ]]; then
-            # Remove local bypass rule (pref 32500)
-            ip rule del from "${DOCKER_NETWORK_SUBNET}" to "${DOCKER_NETWORK_SUBNET}" table main pref 32500 >/dev/null 2>&1 || true
-
-            # Remove bridge gateway tunnel rule (pref 32763)
-            local bridge_gw
-            bridge_gw="${DOCKER_NETWORK_SUBNET%.*}.1"
-            ip rule del from "${bridge_gw}" table 51820 pref 32763 >/dev/null 2>&1 || true
-
-            if [ "${keep_tunnel}" = false ]; then
-                ip rule del from "${DOCKER_NETWORK_SUBNET}" blackhole pref "${KILL_SWITCH_PREF}" >/dev/null 2>&1 || true
-                ip rule del from "${DOCKER_NETWORK_SUBNET}" blackhole pref 32765 >/dev/null 2>&1 || true
-            fi
-
-            while ip rule show | grep -qE "^[0-9]+:[[:space:]]+from[[:space:]]+${DOCKER_NETWORK_SUBNET//./\\.}[[:space:]]+lookup[[:space:]]+51820[[:space:]]*$" && [ ${attempt} -lt ${max_attempts} ]; do
-                ip rule del from "${DOCKER_NETWORK_SUBNET}" table 51820 >/dev/null 2>&1 || break
-                attempt=$((attempt + 1))
-            done
+        if [[ "${SECURE_MODE}" != "true" ]] || [ "${keep_tunnel}" = false ]; then
+            cleanup_standard_mode_remnant_rules "${keep_tunnel}"
         fi
     fi
 
@@ -10531,7 +10710,7 @@ reconcile_steady_state_is_synced() {
     return 1
 }
 
-reconcile_once() {
+_run_reconcile_cycle() {
     local reason="$1"
     local request_id="${2:-}"
     local changed=0
@@ -10540,6 +10719,7 @@ reconcile_once() {
     local k3s_guard_active=false
 
     if ! load_decommissioned_state; then
+        LAST_ERROR="${LAST_ERROR:-Failed to load decommission state}"
         RULES_SYNCED="false"
         IPV4_RULES_SYNCED="false"
         IPV6_RULES_SYNCED="false"
@@ -10548,7 +10728,6 @@ reconcile_once() {
         if [ -n "${request_id}" ]; then
             write_reconcile_result "${request_id}" false
         fi
-        log ERROR "${LAST_ERROR:-Failed to load decommission state}"
         return 1
     fi
     if [[ "${K3S_MODE}" == "true" ]]; then
@@ -10564,6 +10743,7 @@ reconcile_once() {
         fi
         DECOMMISSIONED="false"
         if ! persist_decommissioned_state; then
+            LAST_ERROR="${LAST_ERROR:-Failed to persist decommission state}"
             DECOMMISSIONED="true"
             RULES_SYNCED="false"
             IPV4_RULES_SYNCED="false"
@@ -10573,7 +10753,6 @@ reconcile_once() {
             if [ -n "${request_id}" ]; then
                 write_reconcile_result "${request_id}" false
             fi
-            log ERROR "${LAST_ERROR:-Failed to persist decommission state}"
             return 1
         fi
         if [[ "${K3S_MODE}" == "true" ]]; then
@@ -10603,7 +10782,6 @@ reconcile_once() {
         fi
         LAST_ERROR="${arm_error}"
         fail_reconcile_closed "${request_id}"
-        log ERROR "${LAST_ERROR}"
         return 1
     fi
 
@@ -10659,6 +10837,20 @@ reconcile_once() {
     DNS_PROTECTED="false"
 
     log INFO "reconcile_start reason=${reason}"
+
+    if [[ "${SECURE_MODE}" == "true" ]] && [[ "${K3S_MODE}" != "true" ]] && standard_mode_tunnel_rules_active; then
+        LAST_ERROR="SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on ${DOCKER_NETWORK_SUBNET}; stop one app to avoid conflict"
+        LAST_SYNCED_WG_CFG_SIG=""
+        RULES_SYNCED="false"
+        IPV4_RULES_SYNCED="false"
+        IPV6_RULES_SYNCED="false"
+        DNS_PROTECTED="false"
+        write_state
+        if [ -n "${request_id}" ]; then
+            write_reconcile_result "${request_id}" false
+        fi
+        return 1
+    fi
 
     if ! ensure_reconcile_kill_switch false; then
         LAST_ERROR="${LAST_ERROR:-Failed to install reconciliation kill switch}"
@@ -10824,6 +11016,12 @@ reconcile_once() {
         fi
         applied_wg_sig="${APPLIED_WG_CFG_SIG:-${pre_wg_sig}}"
 
+        if [[ "${SECURE_MODE}" == "true" ]] && [[ "${K3S_MODE}" != "true" ]] && standard_mode_bridge_route_is_active; then
+            LAST_ERROR="SecureMode: Legacy ${DOCKER_NETWORK_NAME} bridge (${DOCKER_NETWORK_SUBNET}) is still active; detach ${DOCKER_NETWORK_NAME} or reboot Umbrel, or switch back to tunnelsats-community"
+            fail_reconcile_closed "${request_id}"
+            return 1
+        fi
+
         if [[ "${K3S_MODE}" != "true" ]] && ! wireguard_handshake_is_fresh; then
             fail_reconcile_closed "${request_id}"
             return 1
@@ -10936,8 +11134,41 @@ reconcile_once() {
     return 0
 }
 
+reconcile_once() {
+    local reason="$1"
+    local request_id="${2:-}"
+    local rc=0
+
+    _run_reconcile_cycle "${reason}" "${request_id}" || rc=$?
+    if [ "${rc}" -eq 0 ]; then
+        LAST_RECONCILE_FAILED="false"
+        LAST_FAILED_WG_CFG_SIG=""
+        return 0
+    fi
+
+    LAST_RECONCILE_EPOCH="$(date +%s)"
+    LAST_RECONCILE_FAILED="true"
+    LAST_FAILED_WG_CFG_SIG="$(compute_wg_config_signature 2>/dev/null || true)"
+    log ERROR "reconcile_failed reason=${reason} error=${LAST_ERROR:-Reconciliation failed}"
+
+    if [[ "${SECURE_MODE}" == "true" ]] && \
+       [[ "${K3S_MODE}" != "true" ]] && \
+       [ "${KILL_SWITCH_ARMED:-false}" = "true" ] && \
+       [[ "${LAST_ERROR:-}" == "No WireGuard config found in /data"* ]]; then
+        if standard_mode_remnants_present; then
+            log WARN "cross_grade_recovery_hint: Community Edition 10.9.9.* host remnants detected while Official Secure Mode /data has no WireGuard config. Your config is still preserved in app-data/tunnelsats-data/. To return to Community Automatic Mode without re-importing, uninstall TunnelSats in the Umbrel App Store (skip in-app Restore) and install tunnelsats-community. To stay on Official Secure Mode, import tunnelsats.conf from app-data/tunnelsats-data/ and detach ${DOCKER_NETWORK_NAME} or reboot Umbrel."
+        else
+            log WARN "cross_grade_recovery_hint: Official Secure Mode /data has no WireGuard config while kill_switch_armed=true. If you updated in-place from the Community Edition, your config is still preserved in app-data/tunnelsats-data/: uninstall TunnelSats in the Umbrel App Store (skip in-app Restore) and install tunnelsats-community, or import tunnelsats.conf from app-data/tunnelsats-data/."
+        fi
+    fi
+
+    return "${rc}"
+}
+
 RECONCILE_PERSISTED_GLOBALS=(
     LAST_RECONCILE_EPOCH
+    LAST_RECONCILE_FAILED
+    LAST_FAILED_WG_CFG_SIG
     RULES_SYNCED
     IPV4_RULES_SYNCED
     IPV6_RULES_SYNCED
@@ -11303,6 +11534,9 @@ run_reconcile_with_watchdog() {
         fi
         LAST_ERROR="Reconciliation timed out after ${timeout_sec}s"
         fail_reconcile_closed "${request_id}" || true
+        LAST_RECONCILE_FAILED="true"
+        LAST_FAILED_WG_CFG_SIG="$(compute_wg_config_signature 2>/dev/null || true)"
+        log ERROR "reconcile_failed reason=${reason} error=${LAST_ERROR}"
         return 1
     fi
 
@@ -11790,6 +12024,10 @@ preserve_fail_closed_dataplane() {
         fi
         return 0
     fi
+    if [[ "${SECURE_MODE}" == "true" ]] && standard_mode_tunnel_rules_active; then
+        log WARN "SecureMode: Active Standard Mode dataplane detected on ${DOCKER_NETWORK_SUBNET}; skipping shared dataplane teardown on shutdown"
+        return 0
+    fi
     local kill_switch_ok=true
     ensure_reconcile_kill_switch || true
     blackhole_managed_docker_endpoints || true
@@ -11873,16 +12111,8 @@ _verify_dataplane_decommissioned_inner() {
                 return 1
             fi
         done
+        verify_standard_mode_remnant_rules_cleared || return 1
         if [[ "${SECURE_MODE}" != "true" ]]; then
-            local bridge_gw="${DOCKER_NETWORK_SUBNET%.*}.1"
-            remove_source_blackhole_rule "${DOCKER_NETWORK_SUBNET}" "${KILL_SWITCH_PREF}" || return 1
-            remove_source_blackhole_rule "${DOCKER_NETWORK_SUBNET}" "32765" || return 1
-            if ip rule show pref 32500 2>/dev/null | grep -Fq -- "from ${DOCKER_NETWORK_SUBNET}" || \
-               ip rule show pref 32763 2>/dev/null | grep -Fq -- "from ${bridge_gw}" || \
-               ip rule show 2>/dev/null | grep -qE "^[0-9]+:[[:space:]]+from[[:space:]]+${DOCKER_NETWORK_SUBNET//./\\.}[[:space:]]+lookup[[:space:]]+51820[[:space:]]*$"; then
-                LAST_ERROR="Failed to remove Docker bridge IPv4 policy rules for ${DOCKER_NETWORK_SUBNET}"
-                return 1
-            fi
             for managed_endpoint in "${DECOMMISSION_SAVED_DOCKER_ENDPOINTS[@]}"; do
                 [ -n "${managed_endpoint}" ] || continue
                 IFS='|' read -r managed_source managed_subnet _ <<< "${managed_endpoint}"
@@ -12099,6 +12329,8 @@ decommission_dataplane() {
     IPV6_RULES_SYNCED="false"
     DNS_PROTECTED="false"
     LAST_SYNCED_WG_CFG_SIG=""
+    LAST_RECONCILE_FAILED="false"
+    LAST_FAILED_WG_CFG_SIG=""
     LAST_ERROR=""
     write_state
     discard_pending_activation_triggers
@@ -12233,6 +12465,10 @@ handle_restart_trigger() {
         run_reconcile_with_watchdog "restart" || true
         return 0
     fi
+    if [[ "${SECURE_MODE}" == "true" ]] && [[ "${K3S_MODE}" != "true" ]] && standard_mode_tunnel_rules_active; then
+        run_reconcile_with_watchdog "restart" || true
+        return 0
+    fi
     LAST_ERROR="Restart requested; dataplane remains fail-closed"
     if ! preserve_fail_closed_dataplane "restart"; then
         log ERROR "${LAST_ERROR:-Failed to preserve fail-closed dataplane before WireGuard restart}"
@@ -12305,10 +12541,22 @@ main_loop() {
             fi
         done < <(find "${RECONCILE_TRIGGER_DIR}" -maxdepth 1 -type f -name '*.trigger' | sort)
 
-        local now
-        now=$(date +%s)
-        if [ $((now - LAST_RECONCILE_EPOCH)) -ge ${RECONCILE_INTERVAL} ]; then
-            run_reconcile_with_watchdog "periodic" || true
+        local config_changed_reconcile=false
+        if [ "${LAST_RECONCILE_FAILED:-false}" = "true" ] && [ "${DECOMMISSIONED:-false}" != "true" ]; then
+            local current_wg_sig
+            current_wg_sig="$(compute_wg_config_signature 2>/dev/null || true)"
+            if [ "${current_wg_sig}" != "${LAST_FAILED_WG_CFG_SIG:-}" ]; then
+                config_changed_reconcile=true
+                run_reconcile_with_watchdog "config_change" || true
+            fi
+        fi
+
+        if [ "${config_changed_reconcile}" = false ]; then
+            local now
+            now=$(date +%s)
+            if [ $((now - LAST_RECONCILE_EPOCH)) -ge ${RECONCILE_INTERVAL} ]; then
+                run_reconcile_with_watchdog "periodic" || true
+            fi
         fi
 
         if [[ "${K3S_MODE}" == "true" ]]; then

@@ -950,4 +950,44 @@ def test_widgets_decommissioned_ignores_stale_conflicts_and_verification_pending
     assert badge_text == "🟠 Setup"
 
 
+def test_widgets_report_blocked_on_cross_grade_bridge_conflict():
+    """Issue #223: Secure Mode active-config bridge conflict must render Blocked + Check App, never Active."""
+    from widgets import build_widget_overview_payload, build_widget_status_payload, classify_widget_shield
 
+    base_status = {
+        "vpn_active": True,
+        "wg_status": "Connected",
+        "target_impl": "lnd",
+        "lnd_detected": True,
+        "lnd_routing_active": True,
+        "rules_synced": True,
+        "decommissioned": False,
+        "server_domain": "us3.tunnelsats.com",
+        "flag": "🇺🇸",
+        "last_reconcile_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "announcement_verification_required": True,
+        "announcement_verified": True,
+        "announcement_conflicts": [],
+        "announcement_diagnostics": [],
+    }
+
+    for conflict_fields in (
+        {"cross_grade_conflict": True, "rules_synced": False, "last_error_code": "cross_grade_bridge_conflict"},
+        {"cross_grade_conflict": True, "rules_synced": True},
+        {"cross_grade_conflict": False, "rules_synced": False, "last_error_code": "cross_grade_bridge_conflict"},
+    ):
+        payload = {**base_status, **conflict_fields}
+        state_key, shield_title, badge_text, node_short = classify_widget_shield(payload)
+        assert state_key == "blocked"
+        assert shield_title == "LND Shield"
+        assert badge_text == "🟠 Blocked"
+        assert node_short == "LND"
+
+        status_widget = build_widget_status_payload(payload)
+        assert status_widget["items"][0]["text"] == "🟠 Blocked"
+        assert status_widget["items"][2]["text"] == "Blocked"
+        assert status_widget["items"][3]["text"] == "Check App"
+
+        overview_widget = build_widget_overview_payload(payload)
+        assert overview_widget["title"].startswith("🟠 Blocked · LND")
+        assert overview_widget["text"] == "Check App"

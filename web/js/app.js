@@ -1215,6 +1215,7 @@ const STATUS_ERROR_HINTS = {
     protected_node_not_running: 'Your protected Lightning node is not running. TunnelSats keeps it blocked until it starts. To protect your other Lightning node instead, switch the node type.',
     reconcile_kill_switch_active: 'The temporary reconciliation kill switch (pref 32762) is still blocking outbound clearnet traffic for your Lightning node. Restart the TunnelSats app from the Umbrel dashboard (or trigger a tunnel restart) and check the daemon logs if it does not clear.',
     reconcile_stale: 'The TunnelSats reconciliation loop heartbeat is overdue or stalled, so protection status cannot be verified. Restart the TunnelSats app from the Umbrel dashboard and check the daemon logs if it persists.',
+    cross_grade_bridge_conflict: 'A legacy Community Edition docker-tunnelsats bridge (10.9.9.0/25) is still active on this host, so Official Secure Mode cannot safely route your Lightning node. To stay on Official Secure Mode, detach your Lightning container from docker-tunnelsats or reboot Umbrel. To return to Community Automatic Mode (with your config preserved in app-data/tunnelsats-data/), uninstall TunnelSats (skip in-app Restore) and install tunnelsats-community.',
     rules_not_synced: 'TunnelSats has not finished applying its protection rules yet. This can take a moment after a restart. If it does not clear, restart the TunnelSats app from the Umbrel dashboard.',
     dataplane_error: 'The TunnelSats background service reported this problem while protecting your node. Traffic stays blocked until it is resolved. Restart the TunnelSats app from the Umbrel dashboard, then re-check. If it keeps happening, open an issue and include the TunnelSats logs (see the FAQ).',
     daemon_unavailable: 'The TunnelSats background service is not responding, so the dashboard cannot read your protection status. Restart the TunnelSats app from the Umbrel dashboard, then re-check.',
@@ -4710,6 +4711,13 @@ function renderNotices(data) {
             btnImport.textContent = 'Import tunnelsats.conf';
             btnImport.addEventListener('click', () => switchTab('import'));
             actionsWrap.appendChild(btnImport);
+        } else if (item.actionType === 'cross_grade_conflict' || item.id === 'cross_grade_bridge_conflict') {
+            const btnRecheck = document.createElement('button');
+            btnRecheck.type = 'button';
+            btnRecheck.className = 'bg-gray-800 hover:bg-gray-700 border border-gray-700 text-white font-semibold text-xs px-3 py-1.5 rounded-lg transition';
+            btnRecheck.textContent = 'Re-check now';
+            btnRecheck.addEventListener('click', () => recheckStatus(btnRecheck));
+            actionsWrap.appendChild(btnRecheck);
         } else if (item.actionType === 'refresh' || item.id === 'telemetry_stale') {
             const btnRefresh = document.createElement('button');
             btnRefresh.type = 'button';
