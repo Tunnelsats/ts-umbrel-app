@@ -59,3 +59,7 @@
 ## [3.6.5]
 
 - Fix Core Lightning (CLN v26.06+) setup and diagnostics by replacing removed ip-discovery with announce-addr-discovered=false and retiring legacy ip-discovery lines, restrict CLN container lookups strictly to lightningd (excluding app/proxy/tor sidecars), fall back to Umbrel CLN's default port 9735 in Secure Mode when port 9736 is not bound, and make Secure Mode and dashboard modals viewport-bounded and scrollable on laptop and mobile screens.
+
+## [3.6.6]
+
+- Log exact reconciliation failure reasons with actionable Community-to-Official cross-grade hints and back off persistent failures to 30s (keeping instant recovery on config changes), clean up orphaned legacy 10.9.9.* rules during Official Restore Node Networking and surface active docker-tunnelsats bridge conflicts across status and widgets, automatically sweep stale Official pref 32762 candidate rules when switching back to Community Standard Mode, and remove the retired legacy tunnelsats stub alongside frontend security dependency updates.
