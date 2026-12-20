@@ -9923,6 +9923,11 @@ cleanup_standard_mode_remnant_rules() {
 verify_standard_mode_remnant_rules_cleared() {
     [[ "${K3S_MODE}" == "true" ]] && return 0
 
+    if [[ "${SECURE_MODE}" == "true" ]] && standard_mode_tunnel_rules_active; then
+        LAST_ERROR="SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on ${DOCKER_NETWORK_SUBNET}; stop tunnelsats-community before running Restore Node Networking"
+        return 1
+    fi
+
     local bridge_gw="${DOCKER_NETWORK_SUBNET%.*}.1"
     local escaped_subnet="${DOCKER_NETWORK_SUBNET//./\\.}"
     local escaped_target="${STANDARD_MODE_TARGET_IP//./\\.}"
@@ -10365,6 +10370,11 @@ cleanup_dataplane() {
         keep_tunnel=true
     fi
     log INFO "Cleaning dataplane rules (keep_tunnel=${keep_tunnel})"
+    if [[ "${SECURE_MODE}" == "true" ]] && [[ "${K3S_MODE}" != "true" ]] && standard_mode_tunnel_rules_active; then
+        LAST_ERROR="SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on ${DOCKER_NETWORK_SUBNET}; stop tunnelsats-community before tearing down shared dataplane"
+        log WARN "${LAST_ERROR}"
+        return 1
+    fi
     remove_tagged_iptables_rules nat PREROUTING "tunnelsats-dnat"
     remove_tagged_iptables_rules nat POSTROUTING "tunnelsats-masq"
     remove_tagged_iptables_rules filter FORWARD "tunnelsats-forward-in"
@@ -10433,7 +10443,7 @@ cleanup_dataplane() {
             persist_managed_docker_policy_state || log WARN "${LAST_ERROR}"
         fi
 
-        if [[ "${SECURE_MODE}" != "true" ]] || [ "${keep_tunnel}" = false ]; then
+        if [[ "${SECURE_MODE}" != "true" ]] || { [ "${keep_tunnel}" = false ] && ! standard_mode_tunnel_rules_active; }; then
             cleanup_standard_mode_remnant_rules "${keep_tunnel}"
         fi
     fi
@@ -10558,6 +10568,18 @@ fail_reconcile_closed() {
     # Try to isolate first, but always clear partially staged NAT/FORWARD and
     # source-routing state even when this attempt fails. The post-cleanup retry
     # then verifies that the dataplane is left fail-closed.
+    if [[ "${SECURE_MODE}" == "true" ]] && standard_mode_tunnel_rules_active; then
+        LAST_ERROR="SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on ${DOCKER_NETWORK_SUBNET}; stop one app to avoid conflict"
+        RULES_SYNCED="false"
+        IPV4_RULES_SYNCED="false"
+        IPV6_RULES_SYNCED="false"
+        DNS_PROTECTED="false"
+        write_state
+        if [ -n "${request_id}" ]; then
+            write_reconcile_result "${request_id}" false
+        fi
+        return 1
+    fi
     if ! ensure_reconcile_kill_switch; then
         pre_cleanup_guard_error="${LAST_ERROR}"
     fi
@@ -10565,7 +10587,20 @@ fail_reconcile_closed() {
         pre_cleanup_guard_error="${pre_cleanup_guard_error:+${pre_cleanup_guard_error}; }${LAST_ERROR}"
     fi
 
-    cleanup_dataplane "--keep-tunnel"
+    if ! cleanup_dataplane "--keep-tunnel"; then
+        if [[ "${SECURE_MODE}" == "true" ]] && standard_mode_tunnel_rules_active; then
+            LAST_ERROR="SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on ${DOCKER_NETWORK_SUBNET}; stop one app to avoid conflict"
+            RULES_SYNCED="false"
+            IPV4_RULES_SYNCED="false"
+            IPV6_RULES_SYNCED="false"
+            DNS_PROTECTED="false"
+            write_state
+            if [ -n "${request_id}" ]; then
+                write_reconcile_result "${request_id}" false
+            fi
+            return 1
+        fi
+    fi
 
     if ! ensure_reconcile_kill_switch; then
         LAST_ERROR="${failure_error}; additionally failed to restore kill switch: ${LAST_ERROR}"
@@ -11032,11 +11067,17 @@ _run_reconcile_cycle() {
     while true; do
         APPLIED_WG_CFG_SIG=""
         pre_wg_sig="$(compute_wg_config_signature || true)"
+        ATTEMPTED_WG_CFG_SIG="${pre_wg_sig}"
+        ATTEMPTED_WG_CFG_SIG_SET="true"
         if ! ensure_wg_up; then
+            if [ -n "${APPLIED_WG_CFG_SIG:-}" ]; then
+                ATTEMPTED_WG_CFG_SIG="${APPLIED_WG_CFG_SIG}"
+            fi
             fail_reconcile_closed "${request_id}"
             return 1
         fi
         applied_wg_sig="${APPLIED_WG_CFG_SIG:-${pre_wg_sig}}"
+        ATTEMPTED_WG_CFG_SIG="${applied_wg_sig}"
 
         if [[ "${SECURE_MODE}" == "true" ]] && [[ "${K3S_MODE}" != "true" ]] && standard_mode_bridge_route_is_active; then
             if standard_mode_tunnel_rules_active; then
@@ -11173,6 +11214,11 @@ reconcile_once() {
     local reason="$1"
     local request_id="${2:-}"
     local rc=0
+    local cycle_start_wg_sig=""
+
+    cycle_start_wg_sig="$(compute_wg_config_signature 2>/dev/null || true)"
+    ATTEMPTED_WG_CFG_SIG=""
+    ATTEMPTED_WG_CFG_SIG_SET="false"
 
     _run_reconcile_cycle "${reason}" "${request_id}" || rc=$?
     if [ "${rc}" -eq 0 ]; then
@@ -11183,7 +11229,14 @@ reconcile_once() {
 
     LAST_RECONCILE_EPOCH="$(date +%s)"
     LAST_RECONCILE_FAILED="true"
-    LAST_FAILED_WG_CFG_SIG="$(compute_wg_config_signature 2>/dev/null || true)"
+    # Record the attempted config snapshot (or pre-cycle signature) rather than
+    # re-hashing the live file post-failure so a config replaced mid-cycle still
+    # triggers an immediate config_change retry on the next supervisor tick.
+    if [ "${ATTEMPTED_WG_CFG_SIG_SET:-false}" = "true" ]; then
+        LAST_FAILED_WG_CFG_SIG="${ATTEMPTED_WG_CFG_SIG}"
+    else
+        LAST_FAILED_WG_CFG_SIG="${cycle_start_wg_sig}"
+    fi
     log ERROR "reconcile_failed reason=${reason} error=${LAST_ERROR:-Reconciliation failed}"
 
     if [[ "${SECURE_MODE}" == "true" ]] && \
@@ -11465,10 +11518,13 @@ run_reconcile_with_watchdog() {
     local timer_pid=""
     local worker_rc=0
     local saved_k3s_watcher_enabled="${K3S_ENABLE_BACKGROUND_WATCHER:-false}"
+    local pre_cycle_wg_sig=""
 
     if [[ ! "${timeout_sec}" =~ ^[0-9]+$ ]] || [ "${timeout_sec}" -lt 1 ]; then
         timeout_sec=55
     fi
+
+    pre_cycle_wg_sig="$(compute_wg_config_signature 2>/dev/null || true)"
 
     state_dump="$(mktemp "/tmp/tunnelsats_reconcile_state.XXXXXX")" || return 1
     timeout_flag="$(mktemp "/tmp/tunnelsats_reconcile_timeout.XXXXXX")" || {
@@ -11570,7 +11626,7 @@ run_reconcile_with_watchdog() {
         LAST_ERROR="Reconciliation timed out after ${timeout_sec}s"
         fail_reconcile_closed "${request_id}" || true
         LAST_RECONCILE_FAILED="true"
-        LAST_FAILED_WG_CFG_SIG="$(compute_wg_config_signature 2>/dev/null || true)"
+        LAST_FAILED_WG_CFG_SIG="${pre_cycle_wg_sig}"
         log ERROR "reconcile_failed reason=${reason} error=${LAST_ERROR}"
         return 1
     fi
@@ -12066,7 +12122,7 @@ preserve_fail_closed_dataplane() {
     local kill_switch_ok=true
     ensure_reconcile_kill_switch || true
     blackhole_managed_docker_endpoints || true
-    cleanup_dataplane "--keep-tunnel"
+    cleanup_dataplane "--keep-tunnel" || true
     if ! ensure_reconcile_kill_switch; then
         kill_switch_ok=false
     fi
@@ -12136,6 +12192,10 @@ _verify_dataplane_decommissioned_inner() {
             done < <(ip -6 rule show pref "${pref}" 2>/dev/null || true)
         done
     else
+        if [[ "${SECURE_MODE}" == "true" ]] && standard_mode_tunnel_rules_active; then
+            LAST_ERROR="SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on ${DOCKER_NETWORK_SUBNET}; stop tunnelsats-community before running Restore Node Networking"
+            return 1
+        fi
         for cleanup_ip in "${DOCKER_TARGET_IP:-}" "${UMBREL_LND_IP}" "${UMBREL_CLN_IP}"; do
             [ -n "${cleanup_ip}" ] || continue
             remove_source_blackhole_rule "${cleanup_ip}" "${KILL_SWITCH_PREF}" || return 1
@@ -12209,6 +12269,20 @@ decommission_dataplane() {
     local decommission_ok=true
     local decommission_error=""
     log INFO "decommission_start request_id=${request_id:-none}"
+    if [[ "${SECURE_MODE}" == "true" ]] && [[ "${K3S_MODE}" != "true" ]] && standard_mode_tunnel_rules_active; then
+        DECOMMISSIONED="false"
+        LAST_ERROR="SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on ${DOCKER_NETWORK_SUBNET}; stop tunnelsats-community before running Restore Node Networking"
+        RULES_SYNCED="false"
+        IPV4_RULES_SYNCED="false"
+        IPV6_RULES_SYNCED="false"
+        DNS_PROTECTED="false"
+        write_state
+        if [ -n "${request_id}" ]; then
+            write_decommission_result "${request_id}" false
+        fi
+        log ERROR "decommission_failed request_id=${request_id:-none} error=${LAST_ERROR}"
+        return 1
+    fi
     stop_k3s_pod_watcher
     stop_k3s_dns_proxy
     K3S_WATCHED_CANDIDATE_POD_IPS=""
@@ -12262,7 +12336,10 @@ decommission_dataplane() {
         fi
     fi
 
-    DEFER_WG_DOWN=true cleanup_dataplane
+    if ! DEFER_WG_DOWN=true cleanup_dataplane; then
+        decommission_ok=false
+        decommission_error="${decommission_error:-${LAST_ERROR:-Failed to clean dataplane rules}}"
+    fi
     if ! verify_dataplane_decommissioned; then
         decommission_ok=false
         decommission_error="${decommission_error:-${LAST_ERROR:-Failed to verify dataplane guard removal}}"
@@ -12327,9 +12404,11 @@ decommission_dataplane() {
         return 1
     fi
 
-    ip route flush table 51820 >/dev/null 2>&1 || true
-    if wg show "${WG_IFACE}" >/dev/null 2>&1; then
-        wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+    if [[ "${SECURE_MODE}" != "true" ]] || [[ "${K3S_MODE}" == "true" ]] || ! standard_mode_tunnel_rules_active; then
+        ip route flush table 51820 >/dev/null 2>&1 || true
+        if wg show "${WG_IFACE}" >/dev/null 2>&1; then
+            wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+        fi
     fi
 
     if [[ "${K3S_MODE}" == "true" ]] || [[ "${SECURE_MODE}" == "true" ]]; then
@@ -12451,7 +12530,12 @@ cleanup() {
         DECOMMISSIONED="false"
     fi
     if [ "${DECOMMISSIONED:-false}" = "true" ]; then
-        cleanup_dataplane || rc=$?
+        if [[ "${SECURE_MODE}" == "true" ]] && [[ "${K3S_MODE}" != "true" ]] && standard_mode_tunnel_rules_active; then
+            log WARN "SecureMode: Active Standard Mode dataplane detected on ${DOCKER_NETWORK_SUBNET}; skipping decommissioned shutdown teardown"
+            rc=0
+        else
+            cleanup_dataplane || rc=$?
+        fi
     elif ! evaluate_kill_switch_arming; then
         preserve_fail_closed_dataplane || rc=$?
         [ "${rc}" -ne 0 ] || rc=1

@@ -10374,6 +10374,78 @@ PYEOF
     assert result.returncode == 0, result.stderr
 
 
+def test_issue_223_concurrent_config_import_during_failure_or_timeout_retries_immediately():
+    """Issue #223: config replaced mid-failure or mid-timeout must not poison LAST_FAILED_WG_CFG_SIG."""
+    result = run_bash(
+        r'''
+source "$1"
+
+K3S_MODE="false"
+SECURE_MODE="true"
+STATE_FILE="${POLICY_TEST_STATE_FILE}.state.json"
+WG_CFG="${WG_DATA_DIR}/tunnelsats.conf"
+printf '[Interface]\nPrivateKey = old-broken-key\n# VPNPort: 19735\n' > "${WG_CFG}"
+OLD_SIG="$(compute_wg_config_signature)"
+
+ensure_reconcile_kill_switch() { return 0; }
+ensure_ipv6_containment() { return 0; }
+ipv6_containment_is_synced() { return 0; }
+cleanup_dataplane() { return 0; }
+detect_lightning_container() {
+    DOCKER_TARGET_IP="10.21.21.9"
+    TARGET_IMPL="lnd"
+    TARGET_CONTAINER_NAME="lightning_lnd_1"
+    return 0
+}
+ip() { return 0; }
+iptables() { return 0; }
+wg() { return 1; }
+wg-quick() { return 0; }
+
+# 1. Config is replaced AFTER ensure_wg_up reads the old config (during downstream failure / fail_reconcile_closed).
+#    LAST_FAILED_WG_CFG_SIG MUST keep OLD_SIG so main_loop immediately detects NEW_SIG != LAST_FAILED_WG_CFG_SIG.
+ensure_wg_up() {
+    APPLIED_WG_CFG_SIG="$(compute_wg_config_signature)"
+    FORWARDING_PORT="19735"
+    return 0
+}
+wireguard_handshake_is_fresh() {
+    # Simulate an operator importing a corrected config while this cycle fails closed
+    printf '[Interface]\nPrivateKey = new-fixed-key\n# VPNPort: 19735\n' > "${WG_CFG}"
+    LAST_ERROR="WireGuard handshake stale"
+    return 1
+}
+
+if reconcile_once "periodic"; then
+    exit 1
+fi
+NEW_SIG="$(compute_wg_config_signature)"
+[[ "${NEW_SIG}" != "${OLD_SIG}" ]]
+[[ "${LAST_RECONCILE_FAILED}" == "true" ]]
+[[ "${LAST_FAILED_WG_CFG_SIG}" == "${OLD_SIG}" ]]
+[[ "${LAST_FAILED_WG_CFG_SIG}" != "${NEW_SIG}" ]]
+
+# 2. Config is replaced while a reconcile worker hangs and hits the watchdog timeout.
+#    LAST_FAILED_WG_CFG_SIG MUST keep pre-timeout signature (NEW_SIG), NOT POST_TIMEOUT_SIG.
+RECONCILE_CYCLE_TIMEOUT=1
+_run_reconcile_cycle() {
+    printf '[Interface]\nPrivateKey = newer-post-timeout-key\n# VPNPort: 19735\n' > "${WG_CFG}"
+    sleep 5
+    return 0
+}
+if run_reconcile_with_watchdog "periodic"; then
+    exit 1
+fi
+POST_TIMEOUT_SIG="$(compute_wg_config_signature)"
+[[ "${POST_TIMEOUT_SIG}" != "${NEW_SIG}" ]]
+[[ "${LAST_RECONCILE_FAILED}" == "true" ]]
+[[ "${LAST_FAILED_WG_CFG_SIG}" == "${NEW_SIG}" ]]
+[[ "${LAST_FAILED_WG_CFG_SIG}" != "${POST_TIMEOUT_SIG}" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_issue_223_secure_mode_decommission_sweeps_standard_mode_remnants_and_preserves_keep_tunnel_and_k3s():
     """Issue #223: Secure Mode decommission sweeps all 10.9.9.* remnants; keep_tunnel=true preserves them; k3s untouched."""
     result = run_bash(
@@ -10499,6 +10571,62 @@ fi
 [[ "${DECOMMISSIONED}" == "false" ]]
 [[ "${RULES}" == *"from 10.9.9.9 blackhole"* ]]
 STUBBORN_RULE=""
+
+# 3b. Secure Mode decommission / cleanup / verification MUST fail non-destructively when a live
+#     Community (Standard Mode) daemon owns 10.9.9.0/25: zero 10.9.9.* rules, iptables, table 51820,
+#     or WireGuard interface may be torn down.
+RULES="${INITIAL_RULES}"
+ROUTES=$'10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n'
+NAT_POSTROUTING=$'-A POSTROUTING -s 10.9.9.0/25 -o tunnelsatsv2 -m comment --comment "tunnelsats-masq" -j MASQUERADE\n'
+FLUSH_CALLS=0
+WG_DOWN_CALLS=0
+IPT_REMOVE_CALLS=0
+remove_tagged_iptables_rules() { IPT_REMOVE_CALLS=$((IPT_REMOVE_CALLS + 1)); }
+wg() { return 0; }
+wg-quick() { WG_DOWN_CALLS=$((WG_DOWN_CALLS + 1)); return 0; }
+iptables() {
+    if [[ "$*" == "-t nat -S POSTROUTING" ]]; then
+        printf '%s' "${NAT_POSTROUTING}"
+        return 0
+    fi
+    return 0
+}
+eval "$(declare -f ip | sed '1s/^ip/_base_ip/')"
+ip() {
+    if [[ "$*" == "route show" ]]; then
+        printf '%s' "${ROUTES}"
+        return 0
+    fi
+    if [[ "$*" == "route flush table 51820" ]]; then
+        FLUSH_CALLS=$((FLUSH_CALLS + 1))
+        return 0
+    fi
+    _base_ip "$@"
+}
+DECOMMISSIONED="false"
+DOCKER_TARGET_IP="10.21.21.9"
+if decommission_dataplane "req-sec-decomm-live-community"; then
+    exit 1
+fi
+[[ "${DECOMMISSIONED}" == "false" ]]
+[[ "${LAST_ERROR}" == "SecureMode: Active Standard Mode"* ]]
+[[ "${FLUSH_CALLS}" == "0" ]]
+[[ "${WG_DOWN_CALLS}" == "0" ]]
+[[ "${IPT_REMOVE_CALLS}" == "0" ]]
+[[ "${RULES}" == "${INITIAL_RULES}" ]]
+if cleanup_dataplane; then
+    exit 1
+fi
+[[ "${IPT_REMOVE_CALLS}" == "0" ]]
+[[ "${RULES}" == "${INITIAL_RULES}" ]]
+if _verify_dataplane_decommissioned_inner; then
+    exit 1
+fi
+[[ "${RULES}" == "${INITIAL_RULES}" ]]
+ROUTES=""
+NAT_POSTROUTING=""
+wg() { return 1; }
+remove_tagged_iptables_rules() { :; }
 
 # 4. K3S_MODE=true MUST leave 10.9.9.* rules 100% untouched during full cleanup and verification
 RULES=$'32762:\tfrom 10.9.9.0/25 blackhole\n32765:\tfrom 10.9.9.9 blackhole\n'
