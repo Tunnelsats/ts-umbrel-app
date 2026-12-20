@@ -9806,20 +9806,37 @@ standard_mode_tunnel_rules_active() {
     local all_rules
     all_rules="$(ip rule show 2>/dev/null || true)"
 
-    if ! printf '%s\n' "${all_rules}" | grep -qE \
-        "^[0-9]+:[[:space:]]+from[[:space:]]+(${escaped_subnet}|${escaped_target}(/32)?|${escaped_gw}(/32)?)[[:space:]]+(lookup|table)[[:space:]]+51820([[:space:]]|$)"; then
-        return 1
-    fi
-
+    # Detect live Standard Mode ownership independently of any temporary pref 32762
+    # reconciliation blackhole held while Community updates its rules. Graceful
+    # Community shutdown (cleanup_dataplane --keep-tunnel) removes all four signals.
     if printf '%s\n' "${all_rules}" | grep -qE \
-        "^${KILL_SWITCH_PREF}:[[:space:]]+from[[:space:]]+(${escaped_subnet}|${escaped_target}(/32)?)[[:space:]]+blackhole([[:space:]]|$)"; then
-        return 1
+        "^[0-9]+:[[:space:]]+from[[:space:]]+(${escaped_subnet}|${escaped_target}(/32)?|${escaped_gw}(/32)?)[[:space:]]+(lookup|table)[[:space:]]+51820([[:space:]]|$)"; then
+        return 0
+    fi
+    if printf '%s\n' "${all_rules}" | grep -qE \
+        "^32500:[[:space:]]+from[[:space:]]+(${escaped_subnet}|${escaped_target}(/32)?)[[:space:]]+to[[:space:]]+${escaped_subnet}[[:space:]]+(lookup|table)[[:space:]]+main([[:space:]]|$)"; then
+        return 0
+    fi
+    if iptables -t nat -S POSTROUTING 2>/dev/null | grep -F -- "-s ${DOCKER_NETWORK_SUBNET}" | grep -qF -- "tunnelsats-masq"; then
+        return 0
+    fi
+    if iptables -t nat -S PREROUTING 2>/dev/null | grep -F -- "--to-destination ${STANDARD_MODE_TARGET_IP}:" | grep -qF -- "tunnelsats-dnat"; then
+        return 0
     fi
 
-    if ! iptables -t nat -S POSTROUTING 2>/dev/null | grep -F -- "-s ${DOCKER_NETWORK_SUBNET}" | grep -qF -- "tunnelsats-masq"; then
-        return 1
-    fi
+    return 1
+}
 
+ensure_legacy_standard_mode_bridge_blackhole() {
+    [[ "${K3S_MODE}" == "true" ]] && return 0
+    [[ "${SECURE_MODE}" == "true" ]] || return 0
+    standard_mode_bridge_route_is_active || return 0
+    standard_mode_tunnel_rules_active && return 0
+
+    ensure_source_blackhole_rule "${DOCKER_NETWORK_SUBNET}" "${KILL_SWITCH_PREF}" \
+        "SecureMode: Failed to quarantine active legacy ${DOCKER_NETWORK_NAME} subnet (${DOCKER_NETWORK_SUBNET})" || return 1
+    ensure_source_blackhole_rule "${STANDARD_MODE_TARGET_IP}" "${KILL_SWITCH_PREF}" \
+        "SecureMode: Failed to quarantine active legacy ${DOCKER_NETWORK_NAME} target (${STANDARD_MODE_TARGET_IP})" || return 1
     return 0
 }
 
@@ -10544,11 +10561,16 @@ fail_reconcile_closed() {
     if ! ensure_reconcile_kill_switch; then
         pre_cleanup_guard_error="${LAST_ERROR}"
     fi
+    if [[ "${SECURE_MODE}" == "true" ]] && ! ensure_legacy_standard_mode_bridge_blackhole; then
+        pre_cleanup_guard_error="${pre_cleanup_guard_error:+${pre_cleanup_guard_error}; }${LAST_ERROR}"
+    fi
 
     cleanup_dataplane "--keep-tunnel"
 
     if ! ensure_reconcile_kill_switch; then
         LAST_ERROR="${failure_error}; additionally failed to restore kill switch: ${LAST_ERROR}"
+    elif [[ "${SECURE_MODE}" == "true" ]] && ! ensure_legacy_standard_mode_bridge_blackhole; then
+        LAST_ERROR="${failure_error}; additionally failed to quarantine legacy bridge: ${LAST_ERROR}"
     elif [ -n "${pre_cleanup_guard_error}" ]; then
         LAST_ERROR="${failure_error}; pre-cleanup kill switch warning: ${pre_cleanup_guard_error}"
     else
@@ -11017,6 +11039,19 @@ _run_reconcile_cycle() {
         applied_wg_sig="${APPLIED_WG_CFG_SIG:-${pre_wg_sig}}"
 
         if [[ "${SECURE_MODE}" == "true" ]] && [[ "${K3S_MODE}" != "true" ]] && standard_mode_bridge_route_is_active; then
+            if standard_mode_tunnel_rules_active; then
+                LAST_ERROR="SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on ${DOCKER_NETWORK_SUBNET}; stop one app to avoid conflict"
+                LAST_SYNCED_WG_CFG_SIG=""
+                RULES_SYNCED="false"
+                IPV4_RULES_SYNCED="false"
+                IPV6_RULES_SYNCED="false"
+                DNS_PROTECTED="false"
+                write_state
+                if [ -n "${request_id}" ]; then
+                    write_reconcile_result "${request_id}" false
+                fi
+                return 1
+            fi
             LAST_ERROR="SecureMode: Legacy ${DOCKER_NETWORK_NAME} bridge (${DOCKER_NETWORK_SUBNET}) is still active; detach ${DOCKER_NETWORK_NAME} or reboot Umbrel, or switch back to tunnelsats-community"
             fail_reconcile_closed "${request_id}"
             return 1

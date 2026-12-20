@@ -10163,7 +10163,11 @@ detect_lightning_container() {
 }
 ip() {
     if [[ "$*" == "rule show" ]]; then
-        printf '32762:\tfrom 10.9.9.0/25 blackhole\n'
+        printf '32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n'
+        return 0
+    fi
+    if [[ "$*" == "rule show pref 32762" ]]; then
+        printf '32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n'
         return 0
     fi
     if [[ "$*" == "route show" ]]; then
@@ -10566,6 +10570,12 @@ ip() {
         printf '%s' "${RULES}" | grep "^${pref}:" || true
         return 0
     fi
+    if [[ "$*" =~ ^rule\ add\ from\ ([^[:space:]]+)\ blackhole\ pref\ ([0-9]+)$ ]]; then
+        local src="${BASH_REMATCH[1]}"
+        local prf="${BASH_REMATCH[2]}"
+        RULES+="${prf}:"$'\t'"from ${src} blackhole"$'\n'
+        return 0
+    fi
     if [[ "$*" == "route show" ]]; then
         printf '%s' "${ROUTES}"
         return 0
@@ -10575,6 +10585,10 @@ ip() {
 iptables() {
     if [[ "$*" == "-t nat -S POSTROUTING" ]]; then
         printf '%s' "${NAT_POSTROUTING}"
+        return 0
+    fi
+    if [[ "$*" == "-t nat -S PREROUTING" ]]; then
+        printf '%s' "${NAT_PREROUTING:-}"
         return 0
     fi
     if [[ "$*" == "-S FORWARD" ]]; then
@@ -10592,6 +10606,7 @@ iptables() {
 ROUTES=$'10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n'
 RULES=$'32764:\tfrom 10.9.9.0/25 lookup 51820\n32764:\tfrom 10.9.9.9 lookup 51820\n'
 NAT_POSTROUTING=$'-A POSTROUTING -s 10.9.9.0/25 -o tunnelsatsv2 -m comment --comment "tunnelsats-masq" -j MASQUERADE\n'
+NAT_PREROUTING=""
 CLEANUP_CALLED=0
 KS_CALLED=0
 : > "${LOG_FILE}"
@@ -10608,6 +10623,33 @@ preserve_fail_closed_dataplane
 [[ "${CLEANUP_CALLED}" == "0" ]]
 [[ "${KS_CALLED}" == "0" ]]
 
+# 1b. Co-running Standard Mode MID-UPDATE (holding temporary pref 32762 blackhole alongside its rules/NAT)
+#     MUST STILL be treated as live ownership so Official never wipes shared NAT/FORWARD rules.
+RULES=$'32500:\tfrom 10.9.9.0/25 to 10.9.9.0/25 lookup main\n32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n32764:\tfrom 10.9.9.0/25 lookup 51820\n'
+NAT_POSTROUTING=$'-A POSTROUTING -s 10.9.9.0/25 -o tunnelsatsv2 -m comment --comment "tunnelsats-masq" -j MASQUERADE\n'
+CLEANUP_CALLED=0
+KS_CALLED=0
+if reconcile_once "periodic"; then
+    exit 1
+fi
+[[ "${CLEANUP_CALLED}" == "0" ]]
+[[ "${KS_CALLED}" == "0" ]]
+[[ "${LAST_ERROR}" == "SecureMode: Active Standard Mode"* ]]
+
+# 1c. Even if Community only has pref 32500 subnet bypass or 10.9.9.9 DNAT while holding 32762
+RULES=$'32762:\tfrom 10.9.9.0/25 blackhole\n'
+NAT_POSTROUTING=""
+NAT_PREROUTING=$'-A PREROUTING -i tunnelsatsv2 -p tcp --dport 19735 -m comment --comment "tunnelsats-dnat" -j DNAT --to-destination 10.9.9.9:9735\n'
+CLEANUP_CALLED=0
+KS_CALLED=0
+if reconcile_once "periodic"; then
+    exit 1
+fi
+[[ "${CLEANUP_CALLED}" == "0" ]]
+[[ "${KS_CALLED}" == "0" ]]
+[[ "${LAST_ERROR}" == "SecureMode: Active Standard Mode"* ]]
+NAT_PREROUTING=""
+
 # 2. Active-config Secure Mode + active 10.9.9.0/25 bridge WITH 10.9.9.* blackholes -> fail closed
 ROUTES=$'10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n'
 RULES=$'32500:\tfrom 10.21.21.9 to 10.21.0.0/16 lookup main\n32764:\tfrom 10.21.21.9 lookup 51820\n32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n'
@@ -10620,13 +10662,16 @@ fi
 [[ "${RULES_SYNCED}" == "false" ]]
 [[ "${LAST_ERROR}" == "SecureMode: Legacy docker-tunnelsats bridge"* ]]
 
-# 3. Active-config Secure Mode + active 10.9.9.0/25 bridge WITHOUT 10.9.9.* blackholes (clearnet leak risk) -> fail closed
+# 3. Active-config Secure Mode + active 10.9.9.0/25 bridge WITHOUT 10.9.9.* blackholes (clearnet leak risk)
+#    MUST fail closed AND actively install pref 32762 blackholes on BOTH 10.9.9.0/25 and 10.9.9.9!
 RULES=$'32500:\tfrom 10.21.21.9 to 10.21.0.0/16 lookup main\n32764:\tfrom 10.21.21.9 lookup 51820\n'
 if reconcile_once "periodic"; then
     exit 1
 fi
 [[ "${RULES_SYNCED}" == "false" ]]
 [[ "${LAST_ERROR}" == "SecureMode: Legacy docker-tunnelsats bridge"* ]]
+printf '%s' "${RULES}" | grep -qE '^32762:[[:space:]]+from[[:space:]]+10\.9\.9\.0/25[[:space:]]+blackhole$'
+printf '%s' "${RULES}" | grep -qE '^32762:[[:space:]]+from[[:space:]]+10\.9\.9\.9[[:space:]]+blackhole$'
 
 # 4. Steady-state fast path MUST reject active 10.9.9.0/25 bridge route
 RULES_SYNCED="true"

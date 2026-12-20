@@ -1516,7 +1516,7 @@ def detect_cross_grade_bridge_conflict(
 def _format_cross_grade_conflict_error(evidence: List[str]) -> str:
     has_blackholes = any(item.startswith("ip_rule_blackhole:") for item in evidence)
     has_tunnel_rules = any(item.startswith("ip_rule_tunnel:") for item in evidence)
-    if has_tunnel_rules and not has_blackholes:
+    if has_tunnel_rules:
         return (
             "SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on "
             "10.9.9.0/25; stop one app to avoid conflict"
@@ -1537,7 +1537,7 @@ def _format_cross_grade_conflict_error(evidence: List[str]) -> str:
 def _build_cross_grade_conflict_banner(evidence: List[str]) -> Dict[str, Any]:
     has_blackholes = any(item.startswith("ip_rule_blackhole:") for item in evidence)
     has_tunnel_rules = any(item.startswith("ip_rule_tunnel:") for item in evidence)
-    if has_tunnel_rules and not has_blackholes:
+    if has_tunnel_rules:
         lead = (
             "An active Community Standard Mode (tunnelsats-community) dataplane is still running "
             "on 10.9.9.0/25 alongside Official Secure Mode. Stop one app to avoid dataplane conflict."

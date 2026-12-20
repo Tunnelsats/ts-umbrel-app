@@ -4932,3 +4932,15 @@ class TestIssue223CrossGradeBridgeConflict:
         conf = app_module._build_cross_grade_conflict_banner(["ip_route:10.9.9.0/25", "ip_rule_blackhole:10.9.9.9"])
         assert "\u2014" not in conf["title"]
         assert "\u2014" not in conf["message"]
+        # Co-running Standard Mode mid-update (table 51820 + temporary 32762 blackhole) still classifies as Active Standard Mode
+        mid_update_evidence = [
+            "ip_route:10.9.9.0/25",
+            "ip_rule_blackhole:10.9.9.0/25",
+            "ip_rule_tunnel:10.9.9.0/25",
+        ]
+        assert app_module._format_cross_grade_conflict_error(mid_update_evidence).startswith(
+            "SecureMode: Active Standard Mode"
+        )
+        mid_banner = app_module._build_cross_grade_conflict_banner(mid_update_evidence)
+        assert "Stop one app" in mid_banner["message"]
+        assert "\u2014" not in mid_banner["message"]
