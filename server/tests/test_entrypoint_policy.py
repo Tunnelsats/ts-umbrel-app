@@ -10136,13 +10136,692 @@ PYEOF
     assert result.returncode == 0, result.stderr
 
 
+def test_issue_223_reconcile_failed_logs_last_error_and_cross_grade_recovery_hint():
+    """Issue #223: every failed reconcile logs reconcile_failed + LAST_ERROR and emits cross-grade WARN hint in Secure Mode."""
+    result = run_bash(
+        r'''
+source "$1"
+
+LOG_FILE="${POLICY_TEST_STATE_FILE}.log"
+log() {
+    printf '%s %s\n' "$1" "$2" >> "${LOG_FILE}"
+}
+
+# 1. Secure Mode + kill_switch_armed=true + missing /data config + 10.9.9.* host remnants
+K3S_MODE="false"
+SECURE_MODE="true"
+DOCKER_TARGET_IP="10.9.9.9"
+ensure_reconcile_kill_switch() { return 0; }
+ensure_ipv6_containment() { return 0; }
+ipv6_containment_is_synced() { return 0; }
+cleanup_dataplane() { return 0; }
+detect_lightning_container() {
+    DOCKER_TARGET_IP="10.21.21.9"
+    TARGET_IMPL="lnd"
+    TARGET_CONTAINER_NAME="lightning_lnd_1"
+    return 0
+}
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n'
+        return 0
+    fi
+    if [[ "$*" == "rule show pref 32762" ]]; then
+        printf '32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n'
+        return 0
+    fi
+    if [[ "$*" == "route show" ]]; then
+        printf '10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n'
+        return 0
+    fi
+    return 0
+}
+iptables() { return 0; }
+
+LAST_RECONCILE_EPOCH=0
+if reconcile_once "periodic"; then
+    exit 1
+fi
+[[ "${LAST_RECONCILE_EPOCH}" -gt 0 ]]
+[[ "${LAST_RECONCILE_FAILED}" == "true" ]]
+[[ "${LAST_FAILED_WG_CFG_SIG}" == "" ]]
+grep -qF 'ERROR reconcile_failed reason=periodic error=No WireGuard config found in /data' "${LOG_FILE}"
+grep -qE '^WARN .*app-data/tunnelsats-data/.*tunnelsats-community' "${LOG_FILE}"
+grep -qF '10.9.9.*' "${LOG_FILE}"
+python3 - "${LOG_FILE}" <<'PYEOF'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+assert "\u2014" not in text, f"Found em dash in log output: {text!r}"
+PYEOF
+
+# 2. Secure Mode + kill_switch_armed=true + missing /data config WITHOUT 10.9.9.* remnants
+: > "${LOG_FILE}"
+ip() { return 0; }
+if reconcile_once "periodic"; then
+    exit 1
+fi
+grep -qF 'ERROR reconcile_failed reason=periodic error=No WireGuard config found in /data' "${LOG_FILE}"
+grep -qE '^WARN .*app-data/tunnelsats-data/.*tunnelsats-community' "${LOG_FILE}"
+! grep -qF '10.9.9.*' "${LOG_FILE}"
+
+# 3. Standard Mode failure path logs reconcile_failed + exact LAST_ERROR
+: > "${LOG_FILE}"
+SECURE_MODE="false"
+DOCKER_SOCK="${POLICY_TEST_STATE_FILE}.missing.sock"
+LAST_RECONCILE_EPOCH=0
+if reconcile_once "manual" "req-std-fail"; then
+    exit 1
+fi
+[[ "${LAST_RECONCILE_EPOCH}" -gt 0 ]]
+grep -qF 'ERROR reconcile_failed reason=manual error=Docker socket unavailable' "${LOG_FILE}"
+[[ "$(grep -c '^ERROR reconcile_failed ' "${LOG_FILE}")" == "1" ]]
+
+# 4. k3s failure path logs reconcile_failed + exact LAST_ERROR
+: > "${LOG_FILE}"
+K3S_MODE="true"
+SECURE_MODE="false"
+detect_lightning_container() {
+    LAST_ERROR="k3s: No running LND/CLN pod detected"
+    return 1
+}
+ensure_k3s_pre_discovery_containment() { return 0; }
+LAST_RECONCILE_EPOCH=0
+if reconcile_once "periodic"; then
+    exit 1
+fi
+[[ "${LAST_RECONCILE_EPOCH}" -gt 0 ]]
+grep -qF 'ERROR reconcile_failed reason=periodic error=k3s: No running LND/CLN pod detected' "${LOG_FILE}"
+
+# 5. Secure Mode detect_lightning_container failure clears default DOCKER_TARGET_IP="10.9.9.9"
+unset -f detect_lightning_container
+source "$1"
+K3S_MODE="false"
+SECURE_MODE="true"
+DOCKER_TARGET_IP="10.9.9.9"
+timeout() { return 1; }
+if detect_lightning_container; then
+    exit 1
+fi
+[[ -z "${DOCKER_TARGET_IP}" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
 
 
+def test_issue_223_main_loop_failure_backoff_and_immediate_triggers():
+    """Issue #223: persistent failures back off to RECONCILE_INTERVAL while manual, restart, and config_change run immediately."""
+    result = run_bash(
+        r'''
+source "$1"
+
+K3S_MODE="false"
+SECURE_MODE="true"
+RECONCILE_INTERVAL=30
+STATE_FILE="${POLICY_TEST_STATE_FILE}.state.json"
+RECONCILE_TRIGGER_DIR="${POLICY_TEST_STATE_FILE}.reconcile_trigger.d"
+RECONCILE_RESULT_DIR="${POLICY_TEST_STATE_FILE}.reconcile_result.d"
+RECONCILE_TRIGGER_LEGACY="${POLICY_TEST_STATE_FILE}.reconcile_trigger_legacy"
+RECONCILE_RESULT_LEGACY="${POLICY_TEST_STATE_FILE}.reconcile_result_legacy.json"
+DECOMMISSION_TRIGGER_DIR="${POLICY_TEST_STATE_FILE}.decomm_trigger.d"
+DECOMMISSION_RESULT_DIR="${POLICY_TEST_STATE_FILE}.decomm_result.d"
+RESTART_TRIGGER="${POLICY_TEST_STATE_FILE}.restart_trigger"
+
+CALL_LOG="${POLICY_TEST_STATE_FILE}.calls"
+: > "${CALL_LOG}"
+TICK_FILE="${POLICY_TEST_STATE_FILE}.tick"
+printf '0\n' > "${TICK_FILE}"
+CLOCK_FILE="${POLICY_TEST_STATE_FILE}.clock"
+printf '1000\n' > "${CLOCK_FILE}"
+
+# Deterministic virtual clock + tick driver inside main_loop
+date() {
+    if [[ "${1:-}" == "+%s" ]]; then
+        cat "${CLOCK_FILE}"
+        return 0
+    fi
+    command date "$@"
+}
+
+ensure_reconcile_kill_switch() { return 0; }
+ensure_ipv6_containment() { return 0; }
+ipv6_containment_is_synced() { return 0; }
+cleanup_dataplane() { return 0; }
+preserve_fail_closed_dataplane() { return 0; }
+detect_lightning_container() {
+    DOCKER_TARGET_IP="10.21.21.9"
+    TARGET_IMPL="lnd"
+    TARGET_CONTAINER_NAME="lightning_lnd_1"
+    return 0
+}
+ensure_wg_up() {
+    local cfg
+    cfg="$(read_wg_config_path)"
+    if [ -z "${cfg}" ]; then
+        LAST_ERROR="No WireGuard config found in /data"
+        return 1
+    fi
+    LAST_ERROR="Simulated post-config failure"
+    return 1
+}
+wg() { return 1; }
+ip() { return 0; }
+iptables() { return 0; }
+
+# Spy around run_reconcile_with_watchdog by wrapping it cleanly in test harness
+eval "$(declare -f run_reconcile_with_watchdog | sed '1s/^run_reconcile_with_watchdog/_orig_run_reconcile_with_watchdog/')"
+run_reconcile_with_watchdog() {
+    printf '%s|%s|%s\n' "$(cat "${CLOCK_FILE}")" "$1" "${2:-}" >> "${CALL_LOG}"
+    _orig_run_reconcile_with_watchdog "$@"
+}
+
+sleep() {
+    # Let the watchdog timer subshell (sleep ${RECONCILE_CYCLE_TIMEOUT}) run real sleep
+    if [ "${1:-}" != "2" ]; then
+        command sleep "$@"
+        return $?
+    fi
+    local tick
+    tick="$(cat "${TICK_FILE}")"
+    tick=$((tick + 1))
+    printf '%s\n' "${tick}" > "${TICK_FILE}"
+    case "${tick}" in
+        1) printf '1002\n' > "${CLOCK_FILE}" ;;
+        2) printf '1010\n' > "${CLOCK_FILE}" ;;
+        3) printf '1025\n' > "${CLOCK_FILE}" ;;
+        4)
+            printf '1027\n' > "${CLOCK_FILE}"
+            ensure_reconcile_dirs
+            printf 'req-manual-1\n' > "${RECONCILE_TRIGGER_DIR}/req-manual-1.trigger"
+            ;;
+        5)
+            printf '1029\n' > "${CLOCK_FILE}"
+            printf 'restart\n' > "${RESTART_TRIGGER}"
+            ;;
+        6)
+            printf '1031\n' > "${CLOCK_FILE}"
+            printf '[Interface]\nPrivateKey = fake\n# VPNPort: 19735\n' > "${WG_DATA_DIR}/tunnelsats.conf"
+            ;;
+        7)
+            # Same failing config -> backoff must hold at 1033 (< 30s after 1031)
+            printf '1033\n' > "${CLOCK_FILE}"
+            ;;
+        8)
+            # 34s after 1031 -> periodic retry fires
+            printf '1065\n' > "${CLOCK_FILE}"
+            ;;
+        *)
+            exit 0
+            ;;
+    esac
+}
+
+( main_loop )
+
+python3 - "${CALL_LOG}" <<'PYEOF'
+import sys
+rows = [line.strip() for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+expected = [
+    "1000|periodic|",
+    "1027|manual|req-manual-1",
+    "1029|restart|",
+    "1031|config_change|",
+    "1065|periodic|",
+]
+assert rows == expected, f"Expected {expected}, got {rows}"
+PYEOF
+'''
+    )
+    assert result.returncode == 0, result.stderr
 
 
+def test_issue_223_concurrent_config_import_during_failure_or_timeout_retries_immediately():
+    """Issue #223: config replaced mid-failure or mid-timeout must not poison LAST_FAILED_WG_CFG_SIG."""
+    result = run_bash(
+        r'''
+source "$1"
+
+K3S_MODE="false"
+SECURE_MODE="true"
+STATE_FILE="${POLICY_TEST_STATE_FILE}.state.json"
+WG_CFG="${WG_DATA_DIR}/tunnelsats.conf"
+printf '[Interface]\nPrivateKey = old-broken-key\n# VPNPort: 19735\n' > "${WG_CFG}"
+OLD_SIG="$(compute_wg_config_signature)"
+
+ensure_reconcile_kill_switch() { return 0; }
+ensure_ipv6_containment() { return 0; }
+ipv6_containment_is_synced() { return 0; }
+cleanup_dataplane() { return 0; }
+detect_lightning_container() {
+    DOCKER_TARGET_IP="10.21.21.9"
+    TARGET_IMPL="lnd"
+    TARGET_CONTAINER_NAME="lightning_lnd_1"
+    return 0
+}
+ip() { return 0; }
+iptables() { return 0; }
+wg() { return 1; }
+wg-quick() { return 0; }
+
+# 1. Config is replaced AFTER ensure_wg_up reads the old config (during downstream failure / fail_reconcile_closed).
+#    LAST_FAILED_WG_CFG_SIG MUST keep OLD_SIG so main_loop immediately detects NEW_SIG != LAST_FAILED_WG_CFG_SIG.
+ensure_wg_up() {
+    APPLIED_WG_CFG_SIG="$(compute_wg_config_signature)"
+    FORWARDING_PORT="19735"
+    return 0
+}
+wireguard_handshake_is_fresh() {
+    # Simulate an operator importing a corrected config while this cycle fails closed
+    printf '[Interface]\nPrivateKey = new-fixed-key\n# VPNPort: 19735\n' > "${WG_CFG}"
+    LAST_ERROR="WireGuard handshake stale"
+    return 1
+}
+
+if reconcile_once "periodic"; then
+    exit 1
+fi
+NEW_SIG="$(compute_wg_config_signature)"
+[[ "${NEW_SIG}" != "${OLD_SIG}" ]]
+[[ "${LAST_RECONCILE_FAILED}" == "true" ]]
+[[ "${LAST_FAILED_WG_CFG_SIG}" == "${OLD_SIG}" ]]
+[[ "${LAST_FAILED_WG_CFG_SIG}" != "${NEW_SIG}" ]]
+
+# 2. Config is replaced while a reconcile worker hangs and hits the watchdog timeout.
+#    LAST_FAILED_WG_CFG_SIG MUST keep pre-timeout signature (NEW_SIG), NOT POST_TIMEOUT_SIG.
+RECONCILE_CYCLE_TIMEOUT=1
+_run_reconcile_cycle() {
+    printf '[Interface]\nPrivateKey = newer-post-timeout-key\n# VPNPort: 19735\n' > "${WG_CFG}"
+    sleep 5
+    return 0
+}
+if run_reconcile_with_watchdog "periodic"; then
+    exit 1
+fi
+POST_TIMEOUT_SIG="$(compute_wg_config_signature)"
+[[ "${POST_TIMEOUT_SIG}" != "${NEW_SIG}" ]]
+[[ "${LAST_RECONCILE_FAILED}" == "true" ]]
+[[ "${LAST_FAILED_WG_CFG_SIG}" == "${NEW_SIG}" ]]
+[[ "${LAST_FAILED_WG_CFG_SIG}" != "${POST_TIMEOUT_SIG}" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr
 
 
+def test_issue_223_secure_mode_decommission_sweeps_standard_mode_remnants_and_preserves_keep_tunnel_and_k3s():
+    """Issue #223: Secure Mode decommission sweeps all 10.9.9.* remnants; keep_tunnel=true preserves them; k3s untouched."""
+    result = run_bash(
+        r'''
+source "$1"
+
+remove_tagged_iptables_rules() { :; }
+cleanup_legacy_connmark_mangle_rules() { :; }
+cleanup_ipv6_containment() { :; }
+# Simulate bridge already gone so get_target_subnet 10.9.9.9 falls back to 10.21.0.0/16
+get_target_subnet() { printf '10.21.0.0/16\n'; }
+wg() { return 1; }
+wg-quick() { return 0; }
+iptables() { return 0; }
+ip6tables() { return 0; }
+persist_decommissioned_state() { return 0; }
+persist_kill_switch_armed_state() { return 0; }
+discard_pending_activation_triggers() { return 0; }
+
+INITIAL_RULES=$'32500:\tfrom 10.9.9.0/25 to 10.9.9.0/25 lookup main\n32500:\tfrom 10.9.9.9 to 10.9.9.0/25 lookup main\n32500:\tfrom 10.9.9.9 ipproto tcp sport 8080 lookup main\n32500:\tfrom 10.21.21.9 to 10.21.0.0/16 lookup main\n32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n32762:\tfrom 10.21.21.9 blackhole\n32762:\tfrom 10.21.21.96 blackhole\n32763:\tfrom 10.9.9.1 lookup 51820\n32764:\tfrom 10.9.9.0/25 table 51820\n32764:\tfrom 10.9.9.9 lookup 51820\n32764:\tfrom 10.21.21.9 lookup 51820\n32765:\tfrom 10.9.9.0/25 blackhole\n32765:\tfrom 10.9.9.9 blackhole\n32765:\tfrom 10.21.21.9 blackhole\n'
+
+RULES="${INITIAL_RULES}"
+STUBBORN_RULE=""
+
+remove_first_matching_rule() {
+    local pattern="$1"
+    RULES="$(python3 - "$RULES" "$pattern" "$STUBBORN_RULE" <<'PYEOF'
+import re, sys
+lines = [l for l in sys.argv[1].splitlines() if l]
+pat = re.compile(sys.argv[2])
+stubborn = sys.argv[3]
+removed = False
+out = []
+for line in lines:
+    if not removed and pat.search(line):
+        if stubborn and stubborn in line:
+            out.append(line)
+        else:
+            removed = True
+        continue
+    out.append(line)
+print("\n".join(out) + ("\n" if out else ""), end="")
+PYEOF
+)"
+}
+
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '%s' "${RULES}"
+        return 0
+    fi
+    if [[ "$*" == "rule show pref "* ]]; then
+        local pref="$4"
+        printf '%s' "${RULES}" | grep "^${pref}:" || true
+        return 0
+    fi
+    if [[ "$1 $2" == "rule del" ]]; then
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ ipproto\ (tcp|6|ipproto-6)\ sport\ ([0-9]+)\ (table|lookup)\ main\ pref\ 32500$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local prt="${BASH_REMATCH[3]}"
+            remove_first_matching_rule "^32500:\s+from\s+${src//./\\.}(?:/32)?\s+ipproto\s+(?:tcp|6|ipproto-6)\s+sport\s+${prt}\s+(?:lookup|table)\s+main(?:\s|$)"
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ to\ ([^[:space:]]+)\ (table|lookup)\ main\ pref\ 32500$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local sub="${BASH_REMATCH[2]}"
+            remove_first_matching_rule "^32500:\s+from\s+${src//./\\.}(?:/32)?\s+to\s+${sub//./\\.}\s+(?:lookup|table)\s+main(?:\s|$)"
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ (table|lookup)\ 51820\ pref\ ([0-9]+)$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local prf="${BASH_REMATCH[3]}"
+            remove_first_matching_rule "^${prf}:\s+from\s+${src//./\\.}(?:/32)?\s+(?:lookup|table)\s+51820(?:\s|$)"
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ (table|lookup)\ 51820$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            remove_first_matching_rule "^\d+:\s+from\s+${src//./\\.}(?:/32)?\s+(?:lookup|table)\s+51820(?:\s|$)"
+            return 0
+        fi
+        if [[ "$*" =~ ^rule\ del\ from\ ([^[:space:]]+)\ blackhole\ pref\ ([0-9]+)$ ]]; then
+            local src="${BASH_REMATCH[1]}"
+            local prf="${BASH_REMATCH[2]}"
+            remove_first_matching_rule "^${prf}:\s+from\s+${src//./\\.}(?:/32)?\s+blackhole(?:\s|$)"
+            return 0
+        fi
+        return 0
+    fi
+    return 0
+}
+
+# 1. Secure Mode keep_tunnel=true MUST NOT delete ANY 10.9.9.* rules (even if DOCKER_TARGET_IP is 10.9.9.9)
+K3S_MODE="false"
+SECURE_MODE="true"
+DOCKER_TARGET_IP="10.9.9.9"
+cleanup_dataplane "--keep-tunnel"
+[[ "${RULES}" == *"32500:"$'\t'"from 10.9.9.0/25 to 10.9.9.0/25 lookup main"* ]]
+[[ "${RULES}" == *"32500:"$'\t'"from 10.9.9.9 to 10.9.9.0/25 lookup main"* ]]
+[[ "${RULES}" == *"32500:"$'\t'"from 10.9.9.9 ipproto tcp sport 8080 lookup main"* ]]
+[[ "${RULES}" == *"32762:"$'\t'"from 10.9.9.0/25 blackhole"* ]]
+[[ "${RULES}" == *"32762:"$'\t'"from 10.9.9.9 blackhole"* ]]
+[[ "${RULES}" == *"32763:"$'\t'"from 10.9.9.1 lookup 51820"* ]]
+[[ "${RULES}" == *"32764:"$'\t'"from 10.9.9.0/25 table 51820"* ]]
+[[ "${RULES}" == *"32764:"$'\t'"from 10.9.9.9 lookup 51820"* ]]
+[[ "${RULES}" == *"32765:"$'\t'"from 10.9.9.0/25 blackhole"* ]]
+[[ "${RULES}" == *"32765:"$'\t'"from 10.9.9.9 blackhole"* ]]
+
+# 2. Secure Mode explicit decommission (keep_tunnel=false) removes ALL 10.9.9.* rules and verifies clean
+RULES="${INITIAL_RULES}"
+DOCKER_TARGET_IP="10.21.21.9"
+decommission_dataplane "req-sec-decomm"
+[[ "${DECOMMISSIONED}" == "true" ]]
+! printf '%s' "${RULES}" | grep -qE '10\.9\.9\.'
+[[ -z "${RULES}" ]]
+
+# 3. Secure Mode verification MUST fail closed if a 10.9.9.* rule survives teardown
+RULES="${INITIAL_RULES}"
+STUBBORN_RULE="from 10.9.9.9 blackhole"
+DECOMMISSIONED="false"
+if decommission_dataplane "req-sec-decomm-stuck"; then
+    exit 1
+fi
+[[ "${DECOMMISSIONED}" == "false" ]]
+[[ "${RULES}" == *"from 10.9.9.9 blackhole"* ]]
+STUBBORN_RULE=""
+
+# 3b. Secure Mode decommission / cleanup / verification MUST fail non-destructively when a live
+#     Community (Standard Mode) daemon owns 10.9.9.0/25: zero 10.9.9.* rules, iptables, table 51820,
+#     or WireGuard interface may be torn down.
+RULES="${INITIAL_RULES}"
+ROUTES=$'10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n'
+NAT_POSTROUTING=$'-A POSTROUTING -s 10.9.9.0/25 -o tunnelsatsv2 -m comment --comment "tunnelsats-masq" -j MASQUERADE\n'
+FLUSH_CALLS=0
+WG_DOWN_CALLS=0
+IPT_REMOVE_CALLS=0
+remove_tagged_iptables_rules() { IPT_REMOVE_CALLS=$((IPT_REMOVE_CALLS + 1)); }
+wg() { return 0; }
+wg-quick() { WG_DOWN_CALLS=$((WG_DOWN_CALLS + 1)); return 0; }
+iptables() {
+    if [[ "$*" == "-t nat -S POSTROUTING" ]]; then
+        printf '%s' "${NAT_POSTROUTING}"
+        return 0
+    fi
+    return 0
+}
+eval "$(declare -f ip | sed '1s/^ip/_base_ip/')"
+ip() {
+    if [[ "$*" == "route show" ]]; then
+        printf '%s' "${ROUTES}"
+        return 0
+    fi
+    if [[ "$*" == "route flush table 51820" ]]; then
+        FLUSH_CALLS=$((FLUSH_CALLS + 1))
+        return 0
+    fi
+    _base_ip "$@"
+}
+DECOMMISSIONED="false"
+DOCKER_TARGET_IP="10.21.21.9"
+if decommission_dataplane "req-sec-decomm-live-community"; then
+    exit 1
+fi
+[[ "${DECOMMISSIONED}" == "false" ]]
+[[ "${LAST_ERROR}" == "SecureMode: Active Standard Mode"* ]]
+[[ "${FLUSH_CALLS}" == "0" ]]
+[[ "${WG_DOWN_CALLS}" == "0" ]]
+[[ "${IPT_REMOVE_CALLS}" == "0" ]]
+[[ "${RULES}" == "${INITIAL_RULES}" ]]
+if cleanup_dataplane; then
+    exit 1
+fi
+[[ "${IPT_REMOVE_CALLS}" == "0" ]]
+[[ "${RULES}" == "${INITIAL_RULES}" ]]
+if _verify_dataplane_decommissioned_inner; then
+    exit 1
+fi
+[[ "${RULES}" == "${INITIAL_RULES}" ]]
+ROUTES=""
+NAT_POSTROUTING=""
+wg() { return 1; }
+remove_tagged_iptables_rules() { :; }
+
+# 4. K3S_MODE=true MUST leave 10.9.9.* rules 100% untouched during full cleanup and verification
+RULES=$'32762:\tfrom 10.9.9.0/25 blackhole\n32765:\tfrom 10.9.9.9 blackhole\n'
+K3S_MODE="true"
+SECURE_MODE="false"
+DOCKER_TARGET_IP="10.42.1.7"
+cleanup_k3s_policy_rules() { return 0; }
+cleanup_k3s_dns_protection() { return 0; }
+remove_k3s_subnet_quarantine() { return 0; }
+cleanup_dataplane
+[[ "${RULES}" == *"32762:"$'\t'"from 10.9.9.0/25 blackhole"* ]]
+[[ "${RULES}" == *"32765:"$'\t'"from 10.9.9.9 blackhole"* ]]
+_verify_dataplane_decommissioned_inner
+'''
+    )
+    assert result.returncode == 0, result.stderr
 
 
+def test_issue_223_secure_mode_active_bridge_conflict_and_corunning_standard_mode_safety():
+    """Issue #223: Secure Mode fails closed on active 10.9.9.0/25 bridge, stays non-destructive for live Standard Mode, and ignores linkdown."""
+    result = run_bash(
+        r'''
+source "$1"
 
+LOG_FILE="${POLICY_TEST_STATE_FILE}.log"
+log() { printf '%s %s\n' "$1" "$2" >> "${LOG_FILE}"; }
 
+WG_CFG="${WG_DATA_DIR}/tunnelsats.conf"
+printf '[Interface]\nPrivateKey = key-v1\n# VPNPort: 19735\n' > "${WG_CFG}"
+
+K3S_MODE="false"
+SECURE_MODE="true"
+CLEANUP_CALLED=0
+KS_CALLED=0
+RULES=""
+ROUTES=""
+NAT_POSTROUTING=""
+
+cleanup_dataplane() { CLEANUP_CALLED=$((CLEANUP_CALLED + 1)); return 0; }
+ensure_reconcile_kill_switch() { KS_CALLED=$((KS_CALLED + 1)); return 0; }
+ensure_ipv6_containment() { return 0; }
+ipv6_containment_is_synced() { return 0; }
+ensure_wg_up() { FORWARDING_PORT="19735"; APPLIED_WG_CFG_SIG="$(compute_wg_config_signature)"; return 0; }
+wireguard_handshake_is_fresh() { return 0; }
+ensure_policy_routing() { POLICY_CHANGED="0"; return 0; }
+ensure_nat_forward_rules() { NAT_CHANGED="0"; return 0; }
+remove_reconcile_kill_switch() { return 0; }
+record_protected_target() { return 0; }
+detect_lightning_container() {
+    DOCKER_TARGET_IP="10.21.21.9"
+    TARGET_IMPL="lnd"
+    TARGET_CONTAINER_NAME="lightning_lnd_1"
+    LN_TARGET_PORT="9735"
+    return 0
+}
+get_target_subnet() { printf '10.21.0.0/16\n'; }
+fail_closed_policy_prerequisites_are_synced() { return 0; }
+rpc_bypass_rules_are_synced_for_source() { return 0; }
+reconcile_kill_switch_is_clear() { return 0; }
+nat_forward_rules_are_synced() { return 0; }
+wg() { return 0; }
+ip() {
+    if [[ "$*" == "rule show" ]]; then
+        printf '%s' "${RULES}"
+        return 0
+    fi
+    if [[ "$*" == "rule show pref "* ]]; then
+        local pref="$4"
+        printf '%s' "${RULES}" | grep "^${pref}:" || true
+        return 0
+    fi
+    if [[ "$*" =~ ^rule\ add\ from\ ([^[:space:]]+)\ blackhole\ pref\ ([0-9]+)$ ]]; then
+        local src="${BASH_REMATCH[1]}"
+        local prf="${BASH_REMATCH[2]}"
+        RULES+="${prf}:"$'\t'"from ${src} blackhole"$'\n'
+        return 0
+    fi
+    if [[ "$*" == "route show" ]]; then
+        printf '%s' "${ROUTES}"
+        return 0
+    fi
+    return 0
+}
+iptables() {
+    if [[ "$*" == "-t nat -S POSTROUTING" ]]; then
+        printf '%s' "${NAT_POSTROUTING}"
+        return 0
+    fi
+    if [[ "$*" == "-t nat -S PREROUTING" ]]; then
+        printf '%s' "${NAT_PREROUTING:-}"
+        return 0
+    fi
+    if [[ "$*" == "-S FORWARD" ]]; then
+        printf '%s\n' \
+            '-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "tunnelsats-forward-in" -j ACCEPT' \
+            '-A FORWARD -i tunnelsatsv2 -d 10.21.21.9 -p tcp --dport 9735 -m conntrack --ctstate NEW -m comment --comment "tunnelsats-forward-in" -j ACCEPT' \
+            '-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 8080 -m conntrack --ctstate NEW,INVALID -m comment --comment "tunnelsats-rpc-reply-only" -j DROP' \
+            '-A FORWARD -s 10.21.21.9 ! -o tunnelsatsv2 -p tcp --sport 10009 -m conntrack --ctstate NEW,INVALID -m comment --comment "tunnelsats-rpc-reply-only" -j DROP'
+        return 0
+    fi
+    return 0
+}
+
+# 1. Live co-running Standard Mode daemon -> non-destructive failure (NO cleanup_dataplane, NO kill switch install)
+ROUTES=$'10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n'
+RULES=$'32764:\tfrom 10.9.9.0/25 lookup 51820\n32764:\tfrom 10.9.9.9 lookup 51820\n'
+NAT_POSTROUTING=$'-A POSTROUTING -s 10.9.9.0/25 -o tunnelsatsv2 -m comment --comment "tunnelsats-masq" -j MASQUERADE\n'
+NAT_PREROUTING=""
+CLEANUP_CALLED=0
+KS_CALLED=0
+: > "${LOG_FILE}"
+if reconcile_once "periodic"; then
+    exit 1
+fi
+[[ "${CLEANUP_CALLED}" == "0" ]]
+[[ "${KS_CALLED}" == "0" ]]
+[[ "${RULES_SYNCED}" == "false" ]]
+[[ "${LAST_ERROR}" == "SecureMode: Active Standard Mode"* ]]
+grep -qF 'ERROR reconcile_failed reason=periodic error=SecureMode: Active Standard Mode' "${LOG_FILE}"
+# Stopping Official Secure Mode while Standard Mode is live must also skip destructive teardown
+preserve_fail_closed_dataplane
+[[ "${CLEANUP_CALLED}" == "0" ]]
+[[ "${KS_CALLED}" == "0" ]]
+
+# 1b. Co-running Standard Mode MID-UPDATE (holding temporary pref 32762 blackhole alongside its rules/NAT)
+#     MUST STILL be treated as live ownership so Official never wipes shared NAT/FORWARD rules.
+RULES=$'32500:\tfrom 10.9.9.0/25 to 10.9.9.0/25 lookup main\n32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n32764:\tfrom 10.9.9.0/25 lookup 51820\n'
+NAT_POSTROUTING=$'-A POSTROUTING -s 10.9.9.0/25 -o tunnelsatsv2 -m comment --comment "tunnelsats-masq" -j MASQUERADE\n'
+CLEANUP_CALLED=0
+KS_CALLED=0
+if reconcile_once "periodic"; then
+    exit 1
+fi
+[[ "${CLEANUP_CALLED}" == "0" ]]
+[[ "${KS_CALLED}" == "0" ]]
+[[ "${LAST_ERROR}" == "SecureMode: Active Standard Mode"* ]]
+
+# 1c. Even if Community only has pref 32500 subnet bypass or 10.9.9.9 DNAT while holding 32762
+RULES=$'32762:\tfrom 10.9.9.0/25 blackhole\n'
+NAT_POSTROUTING=""
+NAT_PREROUTING=$'-A PREROUTING -i tunnelsatsv2 -p tcp --dport 19735 -m comment --comment "tunnelsats-dnat" -j DNAT --to-destination 10.9.9.9:9735\n'
+CLEANUP_CALLED=0
+KS_CALLED=0
+if reconcile_once "periodic"; then
+    exit 1
+fi
+[[ "${CLEANUP_CALLED}" == "0" ]]
+[[ "${KS_CALLED}" == "0" ]]
+[[ "${LAST_ERROR}" == "SecureMode: Active Standard Mode"* ]]
+NAT_PREROUTING=""
+
+# 2. Active-config Secure Mode + active 10.9.9.0/25 bridge WITH 10.9.9.* blackholes -> fail closed
+ROUTES=$'10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n'
+RULES=$'32500:\tfrom 10.21.21.9 to 10.21.0.0/16 lookup main\n32764:\tfrom 10.21.21.9 lookup 51820\n32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n'
+NAT_POSTROUTING=""
+CLEANUP_CALLED=0
+if reconcile_once "periodic"; then
+    exit 1
+fi
+[[ "${CLEANUP_CALLED}" -ge 1 ]]
+[[ "${RULES_SYNCED}" == "false" ]]
+[[ "${LAST_ERROR}" == "SecureMode: Legacy docker-tunnelsats bridge"* ]]
+
+# 3. Active-config Secure Mode + active 10.9.9.0/25 bridge WITHOUT 10.9.9.* blackholes (clearnet leak risk)
+#    MUST fail closed AND actively install pref 32762 blackholes on BOTH 10.9.9.0/25 and 10.9.9.9!
+RULES=$'32500:\tfrom 10.21.21.9 to 10.21.0.0/16 lookup main\n32764:\tfrom 10.21.21.9 lookup 51820\n'
+if reconcile_once "periodic"; then
+    exit 1
+fi
+[[ "${RULES_SYNCED}" == "false" ]]
+[[ "${LAST_ERROR}" == "SecureMode: Legacy docker-tunnelsats bridge"* ]]
+printf '%s' "${RULES}" | grep -qE '^32762:[[:space:]]+from[[:space:]]+10\.9\.9\.0/25[[:space:]]+blackhole$'
+printf '%s' "${RULES}" | grep -qE '^32762:[[:space:]]+from[[:space:]]+10\.9\.9\.9[[:space:]]+blackhole$'
+
+# 4. Steady-state fast path MUST reject active 10.9.9.0/25 bridge route
+RULES_SYNCED="true"
+LAST_SYNCED_WG_CFG_SIG="$(compute_wg_config_signature)"
+FORWARDING_PORT="19735"
+DOCKER_TARGET_IP="10.21.21.9"
+TARGET_IMPL="lnd"
+TARGET_CONTAINER_NAME="lightning_lnd_1"
+if ipv4_rules_are_synced; then
+    exit 1
+fi
+if reconcile_steady_state_is_synced; then
+    exit 1
+fi
+
+# 5. linkdown or absent 10.9.9.0/25 route MUST NOT false-alarm (even with harmless orphaned 10.9.9.* rules)
+ROUTES=$'10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1 linkdown\n'
+RULES=$'32500:\tfrom 10.21.21.9 to 10.21.0.0/16 lookup main\n32764:\tfrom 10.21.21.9 lookup 51820\n32765:\tfrom 10.9.9.9 blackhole\n'
+ipv4_rules_are_synced
+reconcile_steady_state_is_synced
+reconcile_once "periodic"
+[[ "${RULES_SYNCED}" == "true" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr

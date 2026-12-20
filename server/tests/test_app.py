@@ -4716,7 +4716,231 @@ class TestDecommissionStatusAndRpcBypassPorts:
             assert data_default["rpc_bypass_ports"] == []
 
 
+class TestIssue223CrossGradeBridgeConflict:
+    """Issue #223: active-config Secure Mode cross-grade bridge conflict detection and fail-closed status."""
 
+    @staticmethod
+    def _kernel_runner(*, ip_rule="", ip_route="", ip_addr=""):
+        def _run(cmd, *args, **kwargs):
+            if cmd == ["ip", "rule", "show"]:
+                return MagicMock(returncode=0, stdout=ip_rule)
+            if cmd == ["ip", "rule", "show", "pref", "32762"]:
+                lines = [ln for ln in ip_rule.splitlines() if ln.strip().startswith("32762:")]
+                return MagicMock(returncode=0, stdout="\n".join(lines) + ("\n" if lines else ""))
+            if cmd == ["ip", "route", "show"]:
+                return MagicMock(returncode=0, stdout=ip_route)
+            if cmd == ["ip", "-4", "addr", "show", "dev", app_module.WG_INTERFACE_NAME]:
+                return MagicMock(returncode=0 if ip_addr else 1, stdout=ip_addr)
+            return MagicMock(returncode=1, stdout="")
+        return _run
 
+    def test_dataplane_error_code_maps_cross_grade_bridge_conflict_prefixes(self):
+        assert app_module.dataplane_error_code(
+            "SecureMode: Legacy docker-tunnelsats bridge (10.9.9.0/25) is still active; detach docker-tunnelsats or reboot Umbrel, or switch back to tunnelsats-community"
+        ) == app_module.STATUS_ERROR_CROSS_GRADE_BRIDGE_CONFLICT
+        assert app_module.dataplane_error_code(
+            "SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on 10.9.9.0/25; stop one app to avoid conflict"
+        ) == app_module.STATUS_ERROR_CROSS_GRADE_BRIDGE_CONFLICT
 
+    @pytest.mark.parametrize(
+        "ip_rule,ip_route,expected_detected,expected_fragment",
+        [
+            (
+                "32762:\tfrom 10.9.9.0/25 blackhole\n32765:\tfrom 10.9.9.9 blackhole\n",
+                "10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n",
+                True,
+                "ip_rule_blackhole:10.9.9.0/25",
+            ),
+            (
+                "0:\tfrom all lookup local\n32764:\tfrom 10.21.21.9 lookup 51820\n",
+                "10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n",
+                True,
+                "ip_route:10.9.9.0/25",
+            ),
+            (
+                "32764:\tfrom 10.9.9.0/25 table 51820\n",
+                "10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n",
+                True,
+                "ip_rule_tunnel:10.9.9.0/25",
+            ),
+            (
+                "32762:\tfrom 10.9.9.0/25 blackhole\n32765:\tfrom 10.9.9.9 blackhole\n",
+                "10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1 linkdown\n",
+                False,
+                None,
+            ),
+            (
+                "32762:\tfrom 10.9.9.0/25 blackhole\n",
+                "default via 192.168.1.1 dev eth0\n",
+                False,
+                None,
+            ),
+        ],
+    )
+    def test_detect_cross_grade_bridge_conflict_matrix(
+        self, ip_rule, ip_route, expected_detected, expected_fragment
+    ):
+        detected, evidence = app_module.detect_cross_grade_bridge_conflict(
+            configs=["tunnelsats.conf"],
+            secure_mode=True,
+            k3s_mode=False,
+            role="daemon",
+            decommissioned=False,
+            run_cmd=self._kernel_runner(ip_rule=ip_rule, ip_route=ip_route),
+        )
+        assert detected is expected_detected
+        if expected_fragment is not None:
+            assert expected_fragment in evidence
+        else:
+            assert evidence == []
 
+    def test_detect_cross_grade_bridge_conflict_skips_missing_config_modes_and_decommissioned(self):
+        runner = self._kernel_runner(
+            ip_rule="32762:\tfrom 10.9.9.0/25 blackhole\n",
+            ip_route="10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n",
+        )
+        assert app_module.detect_cross_grade_bridge_conflict(
+            configs=[], secure_mode=True, k3s_mode=False, role="daemon", run_cmd=runner
+        ) == (False, [])
+        assert app_module.detect_cross_grade_bridge_conflict(
+            configs=["tunnelsats.conf"], secure_mode=False, k3s_mode=False, role="daemon", run_cmd=runner
+        ) == (False, [])
+        assert app_module.detect_cross_grade_bridge_conflict(
+            configs=["tunnelsats.conf"], secure_mode=True, k3s_mode=True, role="daemon", run_cmd=runner
+        ) == (False, [])
+        assert app_module.detect_cross_grade_bridge_conflict(
+            configs=["tunnelsats.conf"], secure_mode=True, k3s_mode=False, role="web", run_cmd=runner
+        ) == (False, [])
+        assert app_module.detect_cross_grade_bridge_conflict(
+            configs=["tunnelsats.conf"], secure_mode=True, k3s_mode=False, role="daemon", decommissioned=True, run_cmd=runner
+        ) == (False, [])
+
+    @pytest.mark.parametrize(
+        "ip_rule",
+        [
+            "32762:\tfrom 10.9.9.0/25 blackhole\n32765:\tfrom 10.9.9.9 blackhole\n",
+            "0:\tfrom all lookup local\n32764:\tfrom 10.21.21.9 lookup 51820\n",
+        ],
+    )
+    def test_local_status_fails_closed_on_active_config_cross_grade_bridge_conflict(self, client, ip_rule):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with open(os.path.join(tmp_dir, "tunnelsats.conf"), "w", encoding="utf-8") as fp:
+                fp.write("[Interface]\nPrivateKey = fake\n")
+            with open(os.path.join(tmp_dir, app_module.META_FILE), "w", encoding="utf-8") as fp:
+                json.dump({"serverDomain": "us3.tunnelsats.com", "vpnPort": 36789, "nodeType": "lnd"}, fp)
+            lnd_conf = os.path.join(tmp_dir, "lnd.conf")
+            with open(lnd_conf, "w", encoding="utf-8") as fp:
+                fp.write("[Application Options]\nexternalhosts=us3.tunnelsats.com:36789\n")
+            dataplane = app_module.read_dataplane_state()
+            dataplane.update({
+                "dataplane_mode": "secure-mode",
+                "target_impl": "lnd",
+                "target_ip": "10.21.21.9",
+                "rules_synced": True,
+                "ipv4_rules_synced": True,
+                "ipv6_rules_synced": True,
+                "decommissioned": False,
+                "last_reconcile_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "last_error": None,
+            })
+            runner = self._kernel_runner(
+                ip_rule=ip_rule,
+                ip_route="10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1\n",
+                ip_addr="inet 10.9.0.10/32 scope global tunnelsatsv2\n",
+            )
+            with patch("app.DATA_DIR", tmp_dir), \
+                    patch("app.LND_CONFIG_PATH", lnd_conf), \
+                    patch("app.SECURE_MODE", True), \
+                    patch("app.K3S_MODE", False), \
+                    patch("app.TUNNELSATS_ROLE", "daemon"), \
+                    patch("app._get_wireguard_state", return_value=("Connected", "pub1")), \
+                    patch("app.lnd_exists", return_value=True), \
+                    patch("app.cln_exists", return_value=False), \
+                    patch("app.read_dataplane_state", return_value=dataplane), \
+                    patch("app.subprocess.run", side_effect=runner):
+                data = json.loads(client.get("/api/local/status").data)
+
+            assert data["cross_grade_detected"] is False
+            assert data["cross_grade_conflict"] is True
+            assert "ip_route:10.9.9.0/25" in data["cross_grade_conflict_evidence"]
+            assert data["rules_synced"] is False
+            assert data["ipv4_rules_synced"] is False
+            assert data["last_error_code"] == app_module.STATUS_ERROR_CROSS_GRADE_BRIDGE_CONFLICT
+            assert data["last_error"]
+            assert "\u2014" not in data["last_error"]
+            assert data["vpn_internal_ip"] == "10.9.0.10"
+            banners = data["notices"]["banners"]
+            assert not any(b.get("id") == app_module.CROSS_GRADE_NOTICE_ID for b in banners)
+            conflict_banners = [
+                b for b in banners if b.get("id") == app_module.CROSS_GRADE_CONFLICT_NOTICE_ID
+            ]
+            assert len(conflict_banners) == 1
+            assert conflict_banners[0]["action_type"] == "cross_grade_conflict"
+            assert conflict_banners[0]["severity"] == "critical"
+            assert "docker-tunnelsats" in conflict_banners[0]["message"]
+            assert "app-data/tunnelsats-data/" in conflict_banners[0]["message"]
+            assert "tunnelsats-community" in conflict_banners[0]["message"]
+            assert "\u2014" not in conflict_banners[0]["message"]
+
+    def test_local_status_does_not_false_alarm_when_bridge_route_is_linkdown(self, client):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with open(os.path.join(tmp_dir, "tunnelsats.conf"), "w", encoding="utf-8") as fp:
+                fp.write("[Interface]\nPrivateKey = fake\n")
+            with open(os.path.join(tmp_dir, app_module.META_FILE), "w", encoding="utf-8") as fp:
+                json.dump({"serverDomain": "us3.tunnelsats.com", "vpnPort": 36789, "nodeType": "lnd"}, fp)
+            lnd_conf = os.path.join(tmp_dir, "lnd.conf")
+            with open(lnd_conf, "w", encoding="utf-8") as fp:
+                fp.write("[Application Options]\nexternalhosts=us3.tunnelsats.com:36789\n")
+            dataplane = app_module.read_dataplane_state()
+            dataplane.update({
+                "dataplane_mode": "secure-mode",
+                "target_impl": "lnd",
+                "target_ip": "10.21.21.9",
+                "rules_synced": True,
+                "ipv4_rules_synced": True,
+                "ipv6_rules_synced": True,
+                "decommissioned": False,
+                "last_reconcile_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "last_error": None,
+            })
+            runner = self._kernel_runner(
+                ip_rule="32762:\tfrom 10.9.9.0/25 blackhole\n",
+                ip_route="10.9.9.0/25 dev br-abc123 proto kernel scope link src 10.9.9.1 linkdown\n",
+                ip_addr="inet 10.9.0.10/32 scope global tunnelsatsv2\n",
+            )
+            with patch("app.DATA_DIR", tmp_dir), \
+                    patch("app.LND_CONFIG_PATH", lnd_conf), \
+                    patch("app.SECURE_MODE", True), \
+                    patch("app.K3S_MODE", False), \
+                    patch("app.TUNNELSATS_ROLE", "daemon"), \
+                    patch("app._get_wireguard_state", return_value=("Connected", "pub1")), \
+                    patch("app.lnd_exists", return_value=True), \
+                    patch("app.cln_exists", return_value=False), \
+                    patch("app.read_dataplane_state", return_value=dataplane), \
+                    patch("app.subprocess.run", side_effect=runner):
+                data = json.loads(client.get("/api/local/status").data)
+
+            assert data["cross_grade_conflict"] is False
+            assert data["cross_grade_conflict_evidence"] == []
+            assert data["rules_synced"] is True
+            assert data["last_error_code"] is None
+
+    def test_cross_grade_banners_contain_zero_em_dashes(self):
+        rec = app_module._build_cross_grade_recovery_banner(["ip_rule:10.9.9.0/25"])
+        assert "\u2014" not in rec["title"]
+        assert "\u2014" not in rec["message"]
+        conf = app_module._build_cross_grade_conflict_banner(["ip_route:10.9.9.0/25", "ip_rule_blackhole:10.9.9.9"])
+        assert "\u2014" not in conf["title"]
+        assert "\u2014" not in conf["message"]
+        # Co-running Standard Mode mid-update (table 51820 + temporary 32762 blackhole) still classifies as Active Standard Mode
+        mid_update_evidence = [
+            "ip_route:10.9.9.0/25",
+            "ip_rule_blackhole:10.9.9.0/25",
+            "ip_rule_tunnel:10.9.9.0/25",
+        ]
+        assert app_module._format_cross_grade_conflict_error(mid_update_evidence).startswith(
+            "SecureMode: Active Standard Mode"
+        )
+        mid_banner = app_module._build_cross_grade_conflict_banner(mid_update_evidence)
+        assert "Stop one app" in mid_banner["message"]
+        assert "\u2014" not in mid_banner["message"]

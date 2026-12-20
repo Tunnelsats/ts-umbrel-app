@@ -228,6 +228,31 @@ describe('TunnelSats v3.5.0 Frontend UI Suite', () => {
         expect(staleBanner).not.toBeNull();
     });
 
+    test('7b. Cross-grade bridge conflict notice renders Re-check now CTA instead of renewal buttons (#223)', () => {
+        window.renderNotices({
+            cross_grade_detected: false,
+            cross_grade_conflict: true,
+            notices: {
+                banners: [{
+                    id: 'cross_grade_bridge_conflict',
+                    kind: 'cross_grade_conflict',
+                    severity: 'critical',
+                    title: 'Legacy Docker Bridge Conflict (10.9.9.0/25 Active)',
+                    message: 'Detach docker-tunnelsats or reboot Umbrel, or switch back to tunnelsats-community.',
+                    action_type: 'cross_grade_conflict'
+                }]
+            }
+        });
+
+        const region = document.getElementById('notice-region');
+        const conflictBanner = region.querySelector('[data-notice-id="cross_grade_bridge_conflict"]');
+        expect(conflictBanner).not.toBeNull();
+        const buttonTexts = Array.from(conflictBanner.querySelectorAll('button')).map((b) => b.textContent.trim());
+        expect(buttonTexts).toEqual(['Re-check now']);
+        expect(conflictBanner.textContent).not.toContain('Renew Now');
+        expect(conflictBanner.textContent).not.toContain('Auto-Renew');
+    });
+
     test('8. Paid Bandwidth Reset ($1) opens confirmation modal when usage < 70% and requests invoice when confirmed', async () => {
         window.latestStatusData = {
             subscription_telemetry: {

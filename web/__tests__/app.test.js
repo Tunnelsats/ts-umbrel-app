@@ -3217,6 +3217,71 @@ describe('Cross-grade recovery banner (Community -> Official Secure Mode safety 
         window.renderNotices({ cross_grade_detected: false, notices: { banners: [] } });
         expect(banner.classList.contains('hidden')).toBe(true);
     });
+
+    test('Issue #223: active-config cross_grade_bridge_conflict shows status help hint and notice banner with Re-check now (never Renew Now) and zero em dashes', async () => {
+        mockStatus({
+            vpn_active: true,
+            wg_status: 'Connected',
+            secure_mode: true,
+            lnd_detected: true,
+            lnd_routing_active: true,
+            target_impl: 'lnd',
+            configs_found: ['tunnelsats.conf'],
+            rules_synced: false,
+            ipv4_rules_synced: false,
+            cross_grade_detected: false,
+            cross_grade_conflict: true,
+            cross_grade_conflict_evidence: ['ip_route:10.9.9.0/25', 'ip_rule_blackhole:10.9.9.9'],
+            last_error: 'SecureMode: Legacy docker-tunnelsats bridge (10.9.9.0/25) is still active; detach docker-tunnelsats or reboot Umbrel, or switch back to tunnelsats-community',
+            last_error_code: 'cross_grade_bridge_conflict',
+            notices: {
+                cross_grade_detected: false,
+                cross_grade_conflict: true,
+                banners: [{
+                    id: 'cross_grade_bridge_conflict',
+                    kind: 'cross_grade_conflict',
+                    severity: 'critical',
+                    title: 'Legacy Docker Bridge Conflict (10.9.9.0/25 Active)',
+                    message: 'Stale 10.9.9.* blackhole rules alongside the active docker-tunnelsats bridge (10.9.9.0/25) are blocking Lightning egress on 10.9.9.9. Detach docker-tunnelsats or reboot Umbrel, or switch to tunnelsats-community using app-data/tunnelsats-data/.',
+                    action_type: 'cross_grade_conflict'
+                }]
+            }
+        });
+        await window.fetchStatus();
+
+        // Missing-config recovery banner must stay hidden when config is present
+        const recoveryBanner = document.getElementById('cross-grade-recovery-banner');
+        expect(recoveryBanner.classList.contains('hidden')).toBe(true);
+        expect(recoveryBanner.textContent).not.toContain('\u2014');
+
+        // Status help panel renders dedicated hint with zero em dashes
+        const help = document.getElementById('status-help-panel');
+        expect(help.classList.contains('hidden')).toBe(false);
+        const hintText = help.querySelector('.ts-diag-text').textContent;
+        expect(hintText).toContain('docker-tunnelsats');
+        expect(hintText).toContain('reboot Umbrel');
+        expect(hintText).toContain('app-data/tunnelsats-data/');
+        expect(hintText).toContain('tunnelsats-community');
+        expect(hintText).not.toContain('\u2014');
+
+        // Conflict notice renders in #notice-region with Re-check now (NEVER Renew Now / Auto-Renew)
+        const region = document.getElementById('notice-region');
+        expect(region.classList.contains('hidden')).toBe(false);
+        const conflictEl = region.querySelector('[data-notice-id="cross_grade_bridge_conflict"]');
+        expect(conflictEl).not.toBeNull();
+        const buttonTexts = Array.from(conflictEl.querySelectorAll('button')).map((b) => b.textContent.trim());
+        expect(buttonTexts).toEqual(['Re-check now']);
+        expect(conflictEl.textContent).not.toContain('Renew Now');
+        expect(conflictEl.textContent).not.toContain('Auto-Renew (NWC)');
+        expect(conflictEl.textContent).not.toContain('\u2014');
+
+        // Clicking Re-check now triggers /api/local/status fetch
+        const prevCalls = global.fetch.mock.calls.filter(([u]) => u === '/api/local/status').length;
+        conflictEl.querySelector('button').click();
+        await Promise.resolve();
+        const nextCalls = global.fetch.mock.calls.filter(([u]) => u === '/api/local/status').length;
+        expect(nextCalls).toBeGreaterThan(prevCalls);
+    });
 });
 
 describe('Post-decommission status handling & RPC bypass FAQ (#205)', () => {

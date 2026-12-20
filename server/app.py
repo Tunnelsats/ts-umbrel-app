@@ -1146,9 +1146,18 @@ UMBREL_APP_ID = resolve_umbrel_app_id()
 UMBREL_TUNNELSATS_COMPOSE = umbrel_tunnelsats_compose_path(UMBREL_APP_ID)
 TUNNELSATS_DOMAIN_SUFFIX = ".tunnelsats.com"
 CROSS_GRADE_NOTICE_ID = "community_cross_grade_recovery"
+CROSS_GRADE_CONFLICT_NOTICE_ID = "cross_grade_bridge_conflict"
 _STANDARD_MODE_IP_REMNANT_RE = re.compile(
     r"(?<![0-9.])(?:10\.9\.9\.0/25|10\.9\.9\.9(?:/32)?|10\.9\.9\.1(?:/\d+)?)(?![0-9.])"
 )
+_STANDARD_MODE_BLACKHOLE_RULE_RE = re.compile(
+    r"^\d+:\s+from\s+(10\.9\.9\.0/25|10\.9\.9\.9(?:/32)?)\s+blackhole(?:\s|$)"
+)
+_STANDARD_MODE_TUNNEL_RULE_RE = re.compile(
+    r"^\d+:\s+from\s+(10\.9\.9\.0/25|10\.9\.9\.9(?:/32)?|10\.9\.9\.1(?:/32)?)\s+(?:lookup|table)\s+51820(?:\s|$)"
+)
+_STANDARD_MODE_BRIDGE_ROUTE_RE = re.compile(r"^10\.9\.9\.0/25(?:\s|$)")
+_ROUTE_LINKDOWN_RE = re.compile(r"(?:^|\s)linkdown(?:\s|$)")
 _IP_LINK_UP_RE = re.compile(r"<[^>]*\bUP\b[^>]*>")
 DOCKER_CONTAINER_LOOKUP_COMMAND = (
     "sudo docker ps --format '{{.Names}}' | grep -iE 'lnd|lightning|tunnelsats'"
@@ -1168,10 +1177,13 @@ STATUS_ERROR_NO_LIGHTNING_NODE = "no_lightning_node"
 STATUS_ERROR_PROTECTED_NODE_NOT_RUNNING = "protected_node_not_running"
 STATUS_ERROR_RECONCILE_KILL_SWITCH_ACTIVE = "reconcile_kill_switch_active"
 STATUS_ERROR_RECONCILE_STALE = "reconcile_stale"
+STATUS_ERROR_CROSS_GRADE_BRIDGE_CONFLICT = "cross_grade_bridge_conflict"
 STATUS_ERROR_DATAPLANE = "dataplane_error"
 _DATAPLANE_ERROR_CODE_PREFIXES = (
     ("No WireGuard config found", STATUS_ERROR_NO_WIREGUARD_CONFIG),
     ("SecureMode: No Lightning node detected", STATUS_ERROR_NO_LIGHTNING_NODE),
+    ("SecureMode: Legacy docker-tunnelsats bridge", STATUS_ERROR_CROSS_GRADE_BRIDGE_CONFLICT),
+    ("SecureMode: Active Standard Mode", STATUS_ERROR_CROSS_GRADE_BRIDGE_CONFLICT),
     # Standard Mode keeps the protected node blocked while it is not running
     # instead of switching to the other implementation (issue #173).
     ("Waiting for the protected node to start", STATUS_ERROR_PROTECTED_NODE_NOT_RUNNING),
@@ -1323,6 +1335,85 @@ def _detect_active_reconcile_kill_switch(
     return True, parsed_sources
 
 
+def _has_tunnelsats_config(configs: Optional[List[str]] = None) -> bool:
+    if configs is None:
+        config_list: List[str] = []
+        if os.path.isdir(DATA_DIR):
+            try:
+                config_list = [f for f in os.listdir(DATA_DIR) if f.endswith(".conf")]
+            except OSError:
+                config_list = []
+    else:
+        config_list = list(configs)
+    return any(
+        str(name).startswith("tunnelsats") and str(name).endswith(".conf")
+        for name in config_list
+    )
+
+
+def _safe_run_kernel_cmd(
+    runner: Callable[..., Any],
+    cmd: List[str],
+) -> Tuple[int, str]:
+    try:
+        res = runner(cmd, capture_output=True, text=True, timeout=2)
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        return 1, ""
+    rc = getattr(res, "returncode", 1)
+    out = getattr(res, "stdout", "")
+    return rc, out if isinstance(out, str) else ""
+
+
+def _probe_standard_mode_remnants(
+    run_cmd: Optional[Callable[..., Any]] = None,
+) -> Dict[str, List[str]]:
+    """Probe ``ip rule show`` and ``ip route show`` once for Standard Mode ``10.9.9.*`` remnants."""
+    runner = run_cmd or subprocess.run
+    rule_remnants: List[str] = []
+    route_remnants: List[str] = []
+    blackhole_sources: List[str] = []
+    active_bridge_routes: List[str] = []
+    active_tunnel_rules: List[str] = []
+
+    def _append_unique(target: List[str], value: str) -> None:
+        if value and value not in target:
+            target.append(value)
+
+    rc, rule_out = _safe_run_kernel_cmd(runner, ["ip", "rule", "show"])
+    if rc == 0 and rule_out:
+        for line in rule_out.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            for match in _STANDARD_MODE_IP_REMNANT_RE.finditer(stripped):
+                _append_unique(rule_remnants, match.group(0))
+            bh_match = _STANDARD_MODE_BLACKHOLE_RULE_RE.match(stripped)
+            if bh_match:
+                _append_unique(blackhole_sources, _strip_host_cidr(bh_match.group(1)))
+            tun_match = _STANDARD_MODE_TUNNEL_RULE_RE.match(stripped)
+            if tun_match:
+                _append_unique(active_tunnel_rules, _strip_host_cidr(tun_match.group(1)))
+
+    rc, route_out = _safe_run_kernel_cmd(runner, ["ip", "route", "show"])
+    if rc == 0 and route_out:
+        for line in route_out.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            for match in _STANDARD_MODE_IP_REMNANT_RE.finditer(stripped):
+                _append_unique(route_remnants, match.group(0))
+            if _STANDARD_MODE_BRIDGE_ROUTE_RE.match(stripped) and not _ROUTE_LINKDOWN_RE.search(stripped):
+                _append_unique(active_bridge_routes, "10.9.9.0/25")
+
+    return {
+        "rule_remnants": rule_remnants,
+        "route_remnants": route_remnants,
+        "blackhole_sources": blackhole_sources,
+        "active_bridge_routes": active_bridge_routes,
+        "active_tunnel_rules": active_tunnel_rules,
+    }
+
+
 def detect_community_cross_grade(
     configs: Optional[List[str]] = None,
     *,
@@ -1330,6 +1421,7 @@ def detect_community_cross_grade(
     k3s_mode: Optional[bool] = None,
     role: Optional[str] = None,
     run_cmd: Optional[Callable[..., Any]] = None,
+    remnants: Optional[Dict[str, List[str]]] = None,
 ) -> Tuple[bool, List[str]]:
     """Detect an accidental Community -> Official Store cross-grade in Secure Mode.
 
@@ -1341,8 +1433,8 @@ def detect_community_cross_grade(
       ``10.9.9.9``, or ``10.9.9.1``.
 
     An existing ``tunnelsatsv2`` WireGuard interface is recorded only as corroborating
-    evidence when Standard Mode ``10.9.9.*`` remnants are present — never as a
-    standalone trigger — so an Official-only reinstall (where skipping Restore leaves
+    evidence when Standard Mode ``10.9.9.*`` remnants are present (never as a
+    standalone trigger), so an Official-only reinstall (where skipping Restore leaves
     ``tunnelsatsv2`` up while ``app-data/tunnelsats-data/`` never existed) does not
     raise a false Community recovery warning.
     """
@@ -1352,61 +1444,129 @@ def detect_community_cross_grade(
     if not is_secure or is_k3s or effective_role == "web":
         return False, []
 
-    if configs is None:
-        config_list: List[str] = []
-        if os.path.isdir(DATA_DIR):
-            try:
-                config_list = [f for f in os.listdir(DATA_DIR) if f.endswith(".conf")]
-            except OSError:
-                config_list = []
-    else:
-        config_list = list(configs)
-
-    if any(
-        str(name).startswith("tunnelsats") and str(name).endswith(".conf")
-        for name in config_list
-    ):
+    if _has_tunnelsats_config(configs):
         return False, []
 
     runner = run_cmd or subprocess.run
+    probe = remnants if remnants is not None else _probe_standard_mode_remnants(runner)
     evidence: List[str] = []
 
-    def _safe_run(cmd: List[str]) -> Tuple[int, str]:
-        try:
-            res = runner(cmd, capture_output=True, text=True, timeout=2)
-        except (subprocess.SubprocessError, FileNotFoundError, OSError):
-            return 1, ""
-        rc = getattr(res, "returncode", 1)
-        out = getattr(res, "stdout", "")
-        return rc, out if isinstance(out, str) else ""
-
-    rc, rule_out = _safe_run(["ip", "rule", "show"])
-    if rc == 0 and rule_out:
-        match = _STANDARD_MODE_IP_REMNANT_RE.search(rule_out)
-        if match:
-            evidence.append(f"ip_rule:{match.group(0)}")
-
-    rc, route_out = _safe_run(["ip", "route", "show"])
-    if rc == 0 and route_out:
-        match = _STANDARD_MODE_IP_REMNANT_RE.search(route_out)
-        if match:
-            evidence.append(f"ip_route:{match.group(0)}")
+    for token in probe.get("rule_remnants", []):
+        evidence.append(f"ip_rule:{token}")
+    for token in probe.get("route_remnants", []):
+        evidence.append(f"ip_route:{token}")
 
     if not evidence:
         return False, []
 
     wg_detected = False
-    rc, wg_out = _safe_run(["wg", "show", WG_INTERFACE_NAME])
+    rc, wg_out = _safe_run_kernel_cmd(runner, ["wg", "show", WG_INTERFACE_NAME])
     if rc == 0 and f"interface: {WG_INTERFACE_NAME}" in wg_out:
         wg_detected = True
         evidence.append(f"wg_interface:{WG_INTERFACE_NAME}")
 
     if not wg_detected:
-        rc, link_out = _safe_run(["ip", "link", "show", "dev", WG_INTERFACE_NAME])
+        rc, link_out = _safe_run_kernel_cmd(runner, ["ip", "link", "show", "dev", WG_INTERFACE_NAME])
         if rc == 0 and WG_INTERFACE_NAME in link_out and _IP_LINK_UP_RE.search(link_out):
             evidence.append(f"ip_link:{WG_INTERFACE_NAME}")
 
     return True, evidence
+
+
+def detect_cross_grade_bridge_conflict(
+    configs: Optional[List[str]] = None,
+    *,
+    secure_mode: Optional[bool] = None,
+    k3s_mode: Optional[bool] = None,
+    role: Optional[str] = None,
+    decommissioned: bool = False,
+    run_cmd: Optional[Callable[..., Any]] = None,
+    remnants: Optional[Dict[str, List[str]]] = None,
+) -> Tuple[bool, List[str]]:
+    """Detect an active legacy ``10.9.9.0/25`` bridge conflict in active-config Secure Mode.
+
+    Triggers only when ``SECURE_MODE`` is True, ``K3S_MODE`` is False, role is not
+    ``web``, dataplane is not decommissioned, a ``tunnelsats*.conf`` config exists,
+    and an active (non-``linkdown``) ``10.9.9.0/25`` bridge route is still present
+    (whether stale ``10.9.9.*`` blackholes are blocking Lightning or clearnet bypass
+    is possible without blackholes).
+    """
+    is_secure = SECURE_MODE if secure_mode is None else bool(secure_mode)
+    is_k3s = K3S_MODE if k3s_mode is None else bool(k3s_mode)
+    effective_role = TUNNELSATS_ROLE if role is None else str(role).strip().lower()
+    if not is_secure or is_k3s or effective_role == "web" or decommissioned:
+        return False, []
+
+    if not _has_tunnelsats_config(configs):
+        return False, []
+
+    probe = remnants if remnants is not None else _probe_standard_mode_remnants(run_cmd)
+    active_routes = probe.get("active_bridge_routes", [])
+    if not active_routes:
+        return False, []
+
+    evidence: List[str] = [f"ip_route:{route}" for route in active_routes]
+    for src in probe.get("blackhole_sources", []):
+        evidence.append(f"ip_rule_blackhole:{src}")
+    for src in probe.get("active_tunnel_rules", []):
+        evidence.append(f"ip_rule_tunnel:{src}")
+    return True, evidence
+
+
+def _format_cross_grade_conflict_error(evidence: List[str]) -> str:
+    has_blackholes = any(item.startswith("ip_rule_blackhole:") for item in evidence)
+    has_tunnel_rules = any(item.startswith("ip_rule_tunnel:") for item in evidence)
+    if has_tunnel_rules:
+        return (
+            "SecureMode: Active Standard Mode (tunnelsats-community) dataplane detected on "
+            "10.9.9.0/25; stop one app to avoid conflict"
+        )
+    if has_blackholes:
+        return (
+            "SecureMode: Legacy docker-tunnelsats bridge (10.9.9.0/25) and stale 10.9.9.* "
+            "blackhole rules are still active; detach docker-tunnelsats or reboot Umbrel, "
+            "or switch back to tunnelsats-community"
+        )
+    return (
+        "SecureMode: Legacy docker-tunnelsats bridge (10.9.9.0/25) is still active and risks "
+        "bypassing Official Secure Mode over clearnet; detach docker-tunnelsats or reboot Umbrel, "
+        "or switch back to tunnelsats-community"
+    )
+
+
+def _build_cross_grade_conflict_banner(evidence: List[str]) -> Dict[str, Any]:
+    has_blackholes = any(item.startswith("ip_rule_blackhole:") for item in evidence)
+    has_tunnel_rules = any(item.startswith("ip_rule_tunnel:") for item in evidence)
+    if has_tunnel_rules:
+        lead = (
+            "An active Community Standard Mode (tunnelsats-community) dataplane is still running "
+            "on 10.9.9.0/25 alongside Official Secure Mode. Stop one app to avoid dataplane conflict."
+        )
+    elif has_blackholes:
+        lead = (
+            "Stale Community Edition 10.9.9.* blackhole rules alongside the active docker-tunnelsats "
+            "bridge (10.9.9.0/25) are blocking Lightning egress on 10.9.9.9."
+        )
+    else:
+        lead = (
+            "The legacy Community Edition docker-tunnelsats bridge (10.9.9.0/25) is still active "
+            "without blackhole containment, which risks bypassing Official Secure Mode over clearnet."
+        )
+    return {
+        "id": CROSS_GRADE_CONFLICT_NOTICE_ID,
+        "kind": "cross_grade_conflict",
+        "severity": "critical",
+        "title": "Legacy Docker Bridge Conflict (10.9.9.0/25 Active)",
+        "message": (
+            f"{lead} "
+            "To stay on Official Secure Mode, detach your Lightning container from docker-tunnelsats "
+            "or reboot Umbrel. To return to Community Automatic Mode (with your config preserved in "
+            "app-data/tunnelsats-data/), uninstall TunnelSats (skip in-app Restore) and install "
+            "tunnelsats-community."
+        ),
+        "action_type": "cross_grade_conflict",
+        "evidence": list(evidence),
+    }
 
 
 def _build_cross_grade_recovery_banner(evidence: List[str]) -> Dict[str, Any]:
@@ -1417,11 +1577,11 @@ def _build_cross_grade_recovery_banner(evidence: List[str]) -> Dict[str, Any]:
         "title": "Community Edition Config Detected (Official Secure Mode Active)",
         "message": (
             "Your WireGuard config is still safe in app-data/tunnelsats-data/. "
-            "Option 1 (Return to Community Automatic Mode — zero re-import): "
+            "Option 1 (Return to Community Automatic Mode - zero re-import): "
             "Uninstall TunnelSats in the Umbrel App Store (skip in-app Restore) and install "
-            "TunnelSats (Community) from the TunnelSats Community App Store — your subscription restores automatically. "
+            "TunnelSats (Community) from the TunnelSats Community App Store; your subscription restores automatically. "
             "Option 2 (Stay on Official Secure Mode): "
-            "Import tunnelsats.conf from app-data/tunnelsats-data/ and reboot Umbrel to clear the old Docker bridge route."
+            "Import tunnelsats.conf from app-data/tunnelsats-data/ and detach docker-tunnelsats or reboot Umbrel to clear the old Docker bridge route."
         ),
         "action_type": "cross_grade_recovery",
         "evidence": list(evidence),
@@ -5586,7 +5746,17 @@ def _build_local_status_dict() -> Dict[str, Any]:
     kill_switch_active, kill_switch_sources = _detect_active_reconcile_kill_switch(
         dataplane, active_target_impl, lnd_ip, cln_ip
     )
-    cross_grade_detected, cross_grade_evidence = detect_community_cross_grade(configs)
+    standard_mode_remnants = (
+        _probe_standard_mode_remnants()
+        if (SECURE_MODE and not K3S_MODE and TUNNELSATS_ROLE != "web")
+        else None
+    )
+    cross_grade_detected, cross_grade_evidence = detect_community_cross_grade(
+        configs, remnants=standard_mode_remnants
+    )
+    cross_grade_conflict, cross_grade_conflict_evidence = detect_cross_grade_bridge_conflict(
+        configs, decommissioned=is_decommissioned, remnants=standard_mode_remnants
+    )
 
     # Dynamic Internal IP Recovery
     vpn_internal_ip = ""
@@ -5733,6 +5903,21 @@ def _build_local_status_dict() -> Dict[str, Any]:
         if not effective_error:
             effective_error = "k3s: External DNS protection is not active"
             last_error_code = STATUS_ERROR_K3S_DNS_UNPROTECTED
+    if not is_decommissioned and cross_grade_conflict:
+        was_rules_synced = effective_rules_synced
+        effective_rules_synced = False
+        effective_ipv4_rules_synced = False
+        existing_code = last_error_code or dataplane_error_code(effective_error)
+        if not was_rules_synced and existing_code == STATUS_ERROR_CROSS_GRADE_BRIDGE_CONFLICT and effective_error:
+            last_error_code = STATUS_ERROR_CROSS_GRADE_BRIDGE_CONFLICT
+        elif was_rules_synced or existing_code in (
+            None,
+            STATUS_ERROR_RECONCILE_STALE,
+            STATUS_ERROR_RECONCILE_KILL_SWITCH_ACTIVE,
+            STATUS_ERROR_CROSS_GRADE_BRIDGE_CONFLICT,
+        ):
+            effective_error = _format_cross_grade_conflict_error(cross_grade_conflict_evidence)
+            last_error_code = STATUS_ERROR_CROSS_GRADE_BRIDGE_CONFLICT
     if not is_decommissioned and (effective_rules_synced or vpn_active):
         if kill_switch_active:
             was_rules_synced = effective_rules_synced
@@ -5781,18 +5966,18 @@ def _build_local_status_dict() -> Dict[str, Any]:
     )
     telemetry = compute_bandwidth_telemetry(telemetry_src)
     notices = evaluate_subscription_notices(DATA_DIR, meta_data)
+    existing_banners = list(notices.get("banners") or [])
+    prepended_banners: List[Dict[str, Any]] = []
     if cross_grade_detected:
-        existing_banners = list(notices.get("banners") or [])
-        notices = {
-            **notices,
-            "cross_grade_detected": True,
-            "banners": [_build_cross_grade_recovery_banner(cross_grade_evidence), *existing_banners],
-        }
-    else:
-        notices = {
-            **notices,
-            "cross_grade_detected": False,
-        }
+        prepended_banners.append(_build_cross_grade_recovery_banner(cross_grade_evidence))
+    if cross_grade_conflict:
+        prepended_banners.append(_build_cross_grade_conflict_banner(cross_grade_conflict_evidence))
+    notices = {
+        **notices,
+        "cross_grade_detected": bool(cross_grade_detected),
+        "cross_grade_conflict": bool(cross_grade_conflict),
+        "banners": [*prepended_banners, *existing_banners],
+    }
     wallet_on_disk = load_nwc_wallet(DATA_DIR)
     nwc_connected = bool(meta_data.get("nwcConnected") and wallet_on_disk)
     nwc_state_dict = (
@@ -5903,6 +6088,8 @@ def _build_local_status_dict() -> Dict[str, Any]:
         "notices": notices,
         "cross_grade_detected": bool(cross_grade_detected),
         "cross_grade_evidence": cross_grade_evidence,
+        "cross_grade_conflict": bool(cross_grade_conflict),
+        "cross_grade_conflict_evidence": cross_grade_conflict_evidence,
         "pending_order": _sanitize_pending_record(meta_data.get("pendingOrder")),
         "pending_renewal": _sanitize_pending_record(meta_data.get("pendingRenewal")),
         "pending_reset": _sanitize_pending_record(meta_data.get("pendingReset")),

@@ -120,7 +120,12 @@ def classify_widget_shield(status_dict: Dict[str, Any]) -> Tuple[str, str, str, 
     reconcile_blocked = bool(
         status_dict.get("kill_switch_active")
         or status_dict.get("reconcile_stale")
-        or last_error_code in ("reconcile_kill_switch_active", "reconcile_stale")
+        or status_dict.get("cross_grade_conflict")
+        or last_error_code in (
+            "reconcile_kill_switch_active",
+            "reconcile_stale",
+            "cross_grade_bridge_conflict",
+        )
     )
 
     if (
