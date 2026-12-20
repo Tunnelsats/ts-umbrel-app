@@ -10825,3 +10825,253 @@ reconcile_once "periodic"
 '''
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_standard_mode_sweeps_leftover_official_secure_mode_pref_32762_candidates():
+    result = run_bash(
+        r'''
+source "$1"
+
+K3S_MODE="false"
+SECURE_MODE="false"
+DOCKER_NETWORK_SUBNET="10.9.9.0/25"
+DOCKER_TARGET_IP="10.9.9.9"
+UMBREL_LND_IP="10.21.21.9"
+UMBREL_CLN_IP="10.21.21.96"
+TARGET_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.9|10.21.0.0/16|10.21.0.1|0|0")
+MANAGED_DOCKER_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.9|10.21.0.0/16|10.21.0.1|0|0")
+
+KS_RULES=""
+DEL_CALLS=""
+BLOCK_DELETE_SOURCE=""
+
+ip() {
+    if [[ "$1 $2 $3 $4" == "rule show pref 32762" ]]; then
+        printf '%s' "${KS_RULES}"
+        return 0
+    fi
+    if [[ "$1 $2" == "rule del" ]]; then
+        local src=""
+        local i
+        local args=("$@")
+        for ((i = 0; i < ${#args[@]}; i++)); do
+            if [[ "${args[$i]}" == "from" ]]; then
+                src="${args[$((i + 1))]}"
+                break
+            fi
+        done
+        DEL_CALLS+="${src};"
+        if [[ -n "${BLOCK_DELETE_SOURCE}" && "${src}" == "${BLOCK_DELETE_SOURCE}" ]]; then
+            return 0
+        fi
+        local removed_one=false
+        local new_rules=""
+        local line
+        while IFS= read -r line; do
+            [ -n "${line}" ] || continue
+            if [[ "${removed_one}" == "false" ]] && \
+               printf '%s\n' "${line}" | grep -qE "^32762:[[:space:]]+from[[:space:]]+${src//./\\.}(/32)?[[:space:]]+blackhole[[:space:]]*$"; then
+                removed_one=true
+                continue
+            fi
+            new_rules+="${line}"$'\n'
+        done <<< "${KS_RULES}"
+        KS_RULES="${new_rules}"
+        return 0
+    fi
+    return 0
+}
+
+# 1. Standard Mode reconcile_kill_switch_is_clear rejects leftover Official Secure Mode pref 32762 on CLN and LND IPs
+KS_RULES=$'32762:\tfrom 10.21.21.96 blackhole\n'
+if reconcile_kill_switch_is_clear; then exit 1; fi
+
+KS_RULES=$'32762:\tfrom 10.21.21.96/32 blackhole\n'
+if reconcile_kill_switch_is_clear; then exit 1; fi
+
+# Symmetric check when active node is CLN (10.21.21.96) and leftover rule is on LND IP (10.21.21.9)
+TARGET_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.96|10.21.0.0/16|10.21.0.1|0|0")
+MANAGED_DOCKER_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.96|10.21.0.0/16|10.21.0.1|0|0")
+KS_RULES=$'32762:\tfrom 10.21.21.9 blackhole\n'
+if reconcile_kill_switch_is_clear; then exit 1; fi
+
+# 2. Standard Mode remove_reconcile_kill_switch sweeps leftover 10.21.21.96 (including duplicates) when LND is active
+TARGET_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.9|10.21.0.0/16|10.21.0.1|0|0")
+MANAGED_DOCKER_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.9|10.21.0.0/16|10.21.0.1|0|0")
+KS_RULES=$'32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n32762:\tfrom 10.21.21.9 blackhole\n32762:\tfrom 10.21.21.96 blackhole\n32762:\tfrom 10.21.21.96 blackhole\n'
+DEL_CALLS=""
+remove_reconcile_kill_switch
+[[ -z "${KS_RULES}" ]]
+reconcile_kill_switch_is_clear
+
+# 3. Happy path with no leftover candidate rules does NOT issue redundant ip rule del calls for 10.21.21.96
+KS_RULES=$'32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n32762:\tfrom 10.21.21.9 blackhole\n'
+DEL_CALLS=""
+remove_reconcile_kill_switch
+[[ -z "${KS_RULES}" ]]
+[[ "${DEL_CALLS}" != *"10.21.21.96"* ]]
+
+# 4. Symmetric sweep: CLN active, leftover Official LND IP (10.21.21.9) swept cleanly
+TARGET_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.96|10.21.0.0/16|10.21.0.1|0|0")
+MANAGED_DOCKER_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.96|10.21.0.0/16|10.21.0.1|0|0")
+KS_RULES=$'32762:\tfrom 10.9.9.0/25 blackhole\n32762:\tfrom 10.9.9.9 blackhole\n32762:\tfrom 10.21.21.96 blackhole\n32762:\tfrom 10.21.21.9 blackhole\n'
+remove_reconcile_kill_switch
+[[ -z "${KS_RULES}" ]]
+reconcile_kill_switch_is_clear
+
+# 5. Fail-closed if leftover candidate deletion fails
+TARGET_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.9|10.21.0.0/16|10.21.0.1|0|0")
+MANAGED_DOCKER_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.9|10.21.0.0/16|10.21.0.1|0|0")
+KS_RULES=$'32762:\tfrom 10.21.21.96 blackhole\n'
+BLOCK_DELETE_SOURCE="10.21.21.96"
+if remove_reconcile_kill_switch; then exit 1; fi
+[[ "${LAST_ERROR}" == *"10.21.21.96"* ]]
+BLOCK_DELETE_SOURCE=""
+
+# 6. Secure Mode still preserves inactive candidate pref 32762 (no regression)
+SECURE_MODE="true"
+DOCKER_TARGET_IP="10.21.21.9"
+KS_RULES=$'32762:\tfrom 10.21.21.9 blackhole\n32762:\tfrom 10.21.21.96 blackhole\n'
+remove_reconcile_kill_switch
+printf '%s' "${KS_RULES}" | grep -qE '^32762:[[:space:]]+from[[:space:]]+10\.21\.21\.96[[:space:]]+blackhole$'
+! printf '%s' "${KS_RULES}" | grep -qE '^32762:[[:space:]]+from[[:space:]]+10\.21\.21\.9[[:space:]]+blackhole$'
+reconcile_kill_switch_is_clear
+'''
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_standard_mode_periodic_steady_state_detects_and_sweeps_leftover_official_pref_32762():
+    result = run_bash(
+        r'''
+source "$1"
+
+K3S_MODE="false"
+SECURE_MODE="false"
+DOCKER_NETWORK_SUBNET="10.9.9.0/25"
+DOCKER_TARGET_IP="10.9.9.9"
+UMBREL_LND_IP="10.21.21.9"
+UMBREL_CLN_IP="10.21.21.96"
+TARGET_CONTAINER_ID="lnd-container"
+TARGET_CONTAINER_NAME="lightning_lnd_1"
+TARGET_IMPL="lnd"
+LN_TARGET_PORT="9735"
+FORWARDING_PORT="19735"
+TARGET_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.9|10.21.0.0/16|10.21.0.1|0|0")
+MANAGED_DOCKER_IPV4_ENDPOINTS=("10.9.9.9|10.9.9.0/25|10.9.9.1|1|100" "10.21.21.9|10.21.0.0/16|10.21.0.1|0|0")
+
+cat > "${WG_DATA_DIR}/tunnelsats.conf" <<'EOF'
+[Interface]
+PrivateKey = test
+Address = 10.9.0.2/32
+[Peer]
+PublicKey = test
+Endpoint = 178.156.167.202:51820
+EOF
+
+DOCKER_SOCK="${POLICY_TEST_STATE_FILE}.docker.sock"
+python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "${DOCKER_SOCK}"
+
+KS_RULES=$'32762:\tfrom 10.21.21.96 blackhole\n'
+FULL_RECONCILE_RAN=0
+
+docker_api() {
+    if [[ "$1 $2" == "GET /networks/docker-tunnelsats" ]]; then
+        printf '{"Id":"1234567890abcdef","Containers":{"lnd-container":{"Name":"lightning_lnd_1","IPv4Address":"10.9.9.9/25"}}}\n'
+        return 0
+    fi
+    return 1
+}
+
+ip() {
+    if [[ "$1 $2 $3 $4" == "rule show pref 32762" ]]; then
+        printf '%s' "${KS_RULES}"
+        return 0
+    fi
+    if [[ "$1 $2" == "rule add" ]]; then
+        local src=""
+        local i
+        local args=("$@")
+        for ((i = 0; i < ${#args[@]}; i++)); do
+            if [[ "${args[$i]}" == "from" ]]; then
+                src="${args[$((i + 1))]}"
+                break
+            fi
+        done
+        if [[ "$*" == *"blackhole"* && "$*" == *"32762"* ]]; then
+            KS_RULES+=$'32762:\tfrom '"${src}"$' blackhole\n'
+        fi
+        return 0
+    fi
+    if [[ "$1 $2" == "rule del" ]]; then
+        local src=""
+        local i
+        local args=("$@")
+        for ((i = 0; i < ${#args[@]}; i++)); do
+            if [[ "${args[$i]}" == "from" ]]; then
+                src="${args[$((i + 1))]}"
+                break
+            fi
+        done
+        local removed_one=false
+        local new_rules=""
+        local line
+        while IFS= read -r line; do
+            [ -n "${line}" ] || continue
+            if [[ "${removed_one}" == "false" ]] && \
+               printf '%s\n' "${line}" | grep -qE "^32762:[[:space:]]+from[[:space:]]+${src//./\\.}(/32)?[[:space:]]+blackhole[[:space:]]*$"; then
+                removed_one=true
+                continue
+            fi
+            new_rules+="${line}"$'\n'
+        done <<< "${KS_RULES}"
+        KS_RULES="${new_rules}"
+        return 0
+    fi
+    return 0
+}
+
+detect_lightning_container() { return 0; }
+refresh_docker_target_endpoints() { return 0; }
+ensure_docker_network() { return 0; }
+ensure_container_attached() { return 0; }
+resolve_bridge_name() { BRIDGE_NAME="br-1234567890ab"; return 0; }
+ensure_wg_up() { FORWARDING_PORT="19735"; return 0; }
+wireguard_handshake_is_fresh() { return 0; }
+wg() { return 0; }
+ensure_expected_docker_fallback_blackhole() { return 0; }
+ensure_policy_routing() { FULL_RECONCILE_RAN=$((FULL_RECONCILE_RAN + 1)); POLICY_CHANGED="0"; return 0; }
+ensure_nat_forward_rules() { NAT_CHANGED="0"; return 0; }
+ensure_ipv6_containment() { return 0; }
+ipv6_containment_is_synced() { return 0; }
+fail_closed_policy_prerequisites_are_synced() { return 0; }
+nat_rules_are_synced() { return 0; }
+ipv4_rules_are_synced() {
+    if [ "${ALLOW_RECONCILE_KILL_SWITCH_DURING_SYNC}" != "true" ]; then
+        reconcile_kill_switch_is_clear || return 1
+    fi
+    return 0
+}
+write_state() { return 0; }
+cleanup_dataplane() { return 0; }
+
+# Simulate an already-synced Community daemon that inherits stale 32762 for 10.21.21.96 from Official app
+BRIDGE_NAME="br-1234567890ab"
+RULES_SYNCED="true"
+LAST_SYNCED_WG_CFG_SIG="$(compute_wg_config_signature)"
+
+# Steady-state fast path MUST see the leftover 10.21.21.96 rule and fall back to full reconcile
+if reconcile_steady_state_is_synced; then exit 1; fi
+
+reconcile_once "periodic"
+[[ "${FULL_RECONCILE_RAN}" -eq 1 ]]
+[[ "${RULES_SYNCED}" == "true" ]]
+[[ -z "${KS_RULES}" ]]
+
+# Next periodic tick hits steady-state fast path cleanly with zero drift
+reconcile_once "periodic"
+[[ "${FULL_RECONCILE_RAN}" -eq 1 ]]
+[[ "${RULES_SYNCED}" == "true" ]]
+'''
+    )
+    assert result.returncode == 0, result.stderr

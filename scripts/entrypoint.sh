@@ -6112,6 +6112,8 @@ remove_reconcile_kill_switch() {
     local gateway
     local is_tunnel
     local priority
+    local candidate
+    local ks_rules
     local failed=false
 
     if ! remove_source_blackhole_rule "${DOCKER_NETWORK_SUBNET}" "${KILL_SWITCH_PREF}"; then
@@ -6123,6 +6125,19 @@ remove_reconcile_kill_switch() {
             failed=true
         fi
     done
+    # Sweep any leftover Official Secure Mode pref 32762 blackhole rules on
+    # the static Umbrel LND/CLN candidate IPs (for example 10.21.21.96 left
+    # behind after switching back from Official Secure Mode to Community LND).
+    ks_rules="$(ip rule show pref "${KILL_SWITCH_PREF}" 2>/dev/null || true)"
+    if [ -n "${ks_rules}" ]; then
+        for candidate in "${UMBREL_LND_IP:-}" "${UMBREL_CLN_IP:-}"; do
+            if [ -n "${candidate}" ] && reconcile_kill_switch_matches_source "${ks_rules}" "${candidate}"; then
+                if ! remove_source_blackhole_rule "${candidate}" "${KILL_SWITCH_PREF}"; then
+                    failed=true
+                fi
+            fi
+        done
+    fi
     [ "${failed}" = false ]
 }
 
@@ -6153,7 +6168,7 @@ reconcile_kill_switch_is_clear() {
     fi
 
     local candidate entry source
-    for candidate in "${DOCKER_NETWORK_SUBNET:-}" "${DOCKER_TARGET_IP:-}"; do
+    for candidate in "${DOCKER_NETWORK_SUBNET:-}" "${DOCKER_TARGET_IP:-}" "${UMBREL_LND_IP:-}" "${UMBREL_CLN_IP:-}"; do
         if [ -n "${candidate}" ] && reconcile_kill_switch_matches_source "${ks_rules}" "${candidate}"; then
             log WARN "rules_are_synced: reconciliation kill switch (pref ${KILL_SWITCH_PREF}) still active for ${candidate}"
             return 1
