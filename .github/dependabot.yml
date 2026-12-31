@@ -13,13 +13,8 @@ updates:
       default-days: 3
     
     groups:
-      minor-and-patch:
-        patterns:
-          - "*"
-        update-types:
-          - "minor"
-          - "patch"
-      
+      # Specific groups must appear before the wildcard minor-and-patch group
+      # because Dependabot applies first-match-wins grouping.
       utility-types-major:
         patterns:
           - "@types/uuid"
@@ -29,6 +24,13 @@ updates:
           - "jest*"
         update-types:
           - "major"
+
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
     # Prevent Dependabot from suggesting runtime-breaking major updates
     ignore:

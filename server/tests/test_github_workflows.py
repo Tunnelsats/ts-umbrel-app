@@ -39,6 +39,12 @@ def test_dependabot_enforces_three_day_cooldown_across_all_ecosystems():
         if entry.get("package-ecosystem") == "npm":
             assert entry.get("versioning-strategy") == "increase"
 
+    root_npm = next(
+        e for e in updates if e.get("package-ecosystem") == "npm" and e.get("directory") == "/"
+    )
+    group_names = list(root_npm.get("groups", {}).keys())
+    assert group_names.index("utility-types-major") < group_names.index("minor-and-patch")
+
 
 def workflow_triggers(workflow):
     # PyYAML follows YAML 1.1 and reads the bare key `on` as the boolean True.
